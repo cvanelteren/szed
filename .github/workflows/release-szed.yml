@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (e.g. szed-v0.1.0); builds the dispatched ref and labels the release with this tag"
+        description: "Release tag name to label artifacts (builds the dispatched ref, e.g. szed-v0.1.0)"
         required: true
         default: "szed-v0.1.0"
 
@@ -18,7 +18,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
+  build-unix:
     name: Build szed (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -27,21 +27,29 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            ext_dir: "${XDG_DATA_HOME:-$HOME/.local/share}/zed/extensions/installed"
+            deb_arch: amd64
+            rpm_arch: x86_64
+            package_linux: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            deb_arch: arm64
+            rpm_arch: aarch64
+            package_linux: true
           - os: macos-15
             target: aarch64-apple-darwin
-            ext_dir: "$HOME/Library/Application Support/Zed/extensions/installed"
+            deb_arch: ""
+            rpm_arch: ""
+            package_linux: false
 
     steps:
-      # On workflow_dispatch, checks out the dispatched github.ref and labels the archive/release with inputs.tag.
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Linux build dependencies
+      - name: Install Linux build and packaging dependencies
         if: runner.os == 'Linux'
         run: |
           sudo ./script/linux
-          sudo apt-get install -y mold clang
+          sudo apt-get install -y mold clang rpm dpkg-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -56,10 +64,16 @@ jobs:
           RUSTFLAGS: ${{ runner.os == 'Linux' && '-C linker=clang -C link-arg=-fuse-ld=mold' || '' }}
         run: |
           cargo build --release --locked \
-            -p zed -p zed_pdf_sidecar -p zed_latex_sync_sidecar -p zed_typst_sync_sidecar \
-            --bin zed --bin zed-pdf-sidecar --bin zed-latex-sync-sidecar --bin zed-typst-sync-sidecar
+            -p zed \
+            -p zed_pdf_sidecar \
+            -p zed_latex_sync_sidecar \
+            -p zed_typst_sync_sidecar \
+            --bin zed \
+            --bin zed-pdf-sidecar \
+            --bin zed-latex-sync-sidecar \
+            --bin zed-typst-sync-sidecar
 
-      - name: Package release archive
+      - name: Package tarball archive
         shell: bash
         run: |
           TAG="${GITHUB_REF_NAME}"
@@ -74,7 +88,9 @@ jobs:
           cp target/release/zed-latex-sync-sidecar "${STAGE}/bin/"
           cp target/release/zed-typst-sync-sidecar "${STAGE}/bin/"
           cp -r extensions/pdf-viewer extensions/latex-sync extensions/typst-sync "${STAGE}/extensions/"
-          cp SZED.md LICENSE-GPL "${STAGE}/" 2>/dev/null || cp SZED.md "${STAGE}/"
+          cp assets/images/szed_logo.svg "${STAGE}/"
+          cp SZED.md README.md "${STAGE}/"
+          if [ -f LICENSE-GPL ]; then cp LICENSE-GPL "${STAGE}/"; fi
 
           cat > "${STAGE}/install-extensions.sh" <<'EOF'
           #!/usr/bin/env bash
@@ -101,7 +117,7 @@ jobs:
             shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
           fi
 
-      - name: Smoke-test release archive
+      - name: Smoke-test tarball archive
         shell: bash
         run: |
           TAG="${GITHUB_REF_NAME}"
@@ -109,20 +125,132 @@ jobs:
             TAG="${{ inputs.tag }}"
           fi
           STAGE="szed-${TAG}-${{ matrix.target }}"
-          TMPDIR="$(mktemp -d)"
-          trap 'rm -rf "${TMPDIR}"' EXIT
-
-          tar -xzf "${STAGE}.tar.gz" -C "${TMPDIR}"
-          ROOT="${TMPDIR}/${STAGE}"
-
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+          tar -xzf "${STAGE}.tar.gz" -C "${TMP_DIR}"
+          EXTRACTED="${TMP_DIR}/${STAGE}"
           for bin in szed zed-pdf-sidecar zed-latex-sync-sidecar zed-typst-sync-sidecar; do
-            test -x "${ROOT}/bin/${bin}"
+            test -x "${EXTRACTED}/bin/${bin}"
           done
-          test -x "${ROOT}/install-extensions.sh"
-
+          test -x "${EXTRACTED}/install-extensions.sh"
           for ext in pdf-viewer latex-sync typst-sync; do
-            test -f "${ROOT}/extensions/${ext}/extension.toml"
+            test -f "${EXTRACTED}/extensions/${ext}/extension.toml"
           done
+
+      - name: Package .deb (Debian / Ubuntu)
+        if: matrix.package_linux
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          PKG_VER="${TAG#szed-v}"
+          PKG_VER="${PKG_VER#v}"
+          PKG_VER="${PKG_VER//[^0-9A-Za-z.+-]/~}"
+          if [[ ! "${PKG_VER}" =~ ^[0-9] ]]; then PKG_VER="0.1.0"; fi
+
+          DEB_ROOT="deb-pkg"
+          mkdir -p "${DEB_ROOT}/DEBIAN" \
+                   "${DEB_ROOT}/usr/bin" \
+                   "${DEB_ROOT}/usr/share/szed/extensions" \
+                   "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps" \
+                   "${DEB_ROOT}/usr/share/applications"
+
+          cp target/release/zed "${DEB_ROOT}/usr/bin/szed"
+          cp target/release/zed-pdf-sidecar "${DEB_ROOT}/usr/bin/"
+          cp target/release/zed-latex-sync-sidecar "${DEB_ROOT}/usr/bin/"
+          cp target/release/zed-typst-sync-sidecar "${DEB_ROOT}/usr/bin/"
+          cp -r extensions/pdf-viewer extensions/latex-sync extensions/typst-sync "${DEB_ROOT}/usr/share/szed/extensions/"
+          cp assets/images/szed_logo.svg "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps/szed.svg"
+
+          cat > "${DEB_ROOT}/usr/share/applications/szed.desktop" <<'EOF'
+          [Desktop Entry]
+          Name=szed (Scientific Zed)
+          Comment=Scientific Zed — GPU-accelerated editor with PDF, LaTeX SyncTeX, Typst, and Notebook workflows
+          Exec=/usr/bin/szed %U
+          Icon=szed
+          Terminal=false
+          Type=Application
+          Categories=Development;Science;TextEditor;
+          StartupNotify=true
+          EOF
+
+          cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
+          Package: szed
+          Version: ${PKG_VER}
+          Section: editors
+          Priority: optional
+          Architecture: ${{ matrix.deb_arch }}
+          Recommends: poppler-utils
+          Maintainer: szed maintainers <szed@users.noreply.github.com>
+          Description: Scientific Zed (szed) — experimental Zed fork with custom-view extensions
+           Prototypes a generic GPUI custom-view extension system and scientific
+           workflows (PDF viewer, LaTeX SyncTeX, Typst watch, Jupyter notebooks)
+           with the goal of upstream adoption by Zed.
+          EOF
+
+          DEB_FILE="szed-${TAG}-linux-${{ matrix.deb_arch }}.deb"
+          dpkg-deb --build --root-owner-group "${DEB_ROOT}" "${DEB_FILE}"
+          sha256sum "${DEB_FILE}" > "${DEB_FILE}.sha256"
+
+      - name: Package .rpm (Fedora / RHEL / openSUSE)
+        if: matrix.package_linux
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          PKG_VER="${TAG#szed-v}"
+          PKG_VER="${PKG_VER#v}"
+          PKG_VER="${PKG_VER//-/.}"
+          if [[ ! "${PKG_VER}" =~ ^[0-9] ]]; then PKG_VER="0.1.0"; fi
+
+          RPM_TOP="${PWD}/rpmbuild"
+          mkdir -p "${RPM_TOP}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+
+          cat > "${RPM_TOP}/SPECS/szed.spec" <<EOF
+          Name:           szed
+          Version:        ${PKG_VER}
+          Release:        1%{?dist}
+          Summary:        Scientific Zed (szed) — experimental Zed fork with custom-view extensions
+          License:        GPL-3.0-or-later
+          Recommends:     poppler-utils
+
+          %description
+          Scientific Zed (szed) prototypes a generic GPUI custom-view extension
+          system and scientific workflows (PDF viewer, LaTeX SyncTeX, Typst watch,
+          Jupyter notebooks) with the goal of upstream adoption by Zed.
+
+          %install
+          mkdir -p %{buildroot}/usr/bin
+          mkdir -p %{buildroot}/usr/share/szed/extensions
+          mkdir -p %{buildroot}/usr/share/icons/hicolor/scalable/apps
+          mkdir -p %{buildroot}/usr/share/applications
+          cp "${PWD}/target/release/zed" %{buildroot}/usr/bin/szed
+          cp "${PWD}/target/release/zed-pdf-sidecar" %{buildroot}/usr/bin/
+          cp "${PWD}/target/release/zed-latex-sync-sidecar" %{buildroot}/usr/bin/
+          cp "${PWD}/target/release/zed-typst-sync-sidecar" %{buildroot}/usr/bin/
+          cp -r "${PWD}/extensions/pdf-viewer" "${PWD}/extensions/latex-sync" "${PWD}/extensions/typst-sync" %{buildroot}/usr/share/szed/extensions/
+          cp "${PWD}/assets/images/szed_logo.svg" %{buildroot}/usr/share/icons/hicolor/scalable/apps/szed.svg
+          cp "${PWD}/deb-pkg/usr/share/applications/szed.desktop" %{buildroot}/usr/share/applications/szed.desktop
+
+          %files
+          /usr/bin/szed
+          /usr/bin/zed-pdf-sidecar
+          /usr/bin/zed-latex-sync-sidecar
+          /usr/bin/zed-typst-sync-sidecar
+          /usr/share/szed/extensions
+          /usr/share/icons/hicolor/scalable/apps/szed.svg
+          /usr/share/applications/szed.desktop
+          EOF
+
+          rpmbuild --define "_topdir ${RPM_TOP}" --define "_build_id_links none" -bb "${RPM_TOP}/SPECS/szed.spec"
+          RPM_OUT="$(find "${RPM_TOP}/RPMS" -name '*.rpm' | head -n 1)"
+          RPM_FILE="szed-${TAG}-linux-${{ matrix.rpm_arch }}.rpm"
+          cp "${RPM_OUT}" "${RPM_FILE}"
+          sha256sum "${RPM_FILE}" > "${RPM_FILE}.sha256"
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
@@ -131,10 +259,81 @@ jobs:
           path: |
             szed-*.tar.gz
             szed-*.tar.gz.sha256
+            szed-*.deb
+            szed-*.deb.sha256
+            szed-*.rpm
+            szed-*.rpm.sha256
+
+  build-windows:
+    name: Build szed (x86_64-pc-windows-msvc)
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: szed-x86_64-pc-windows-msvc
+
+      - name: Build szed and science sidecar binaries
+        run: |
+          cargo build --release --locked `
+            -p zed `
+            -p zed_pdf_sidecar `
+            -p zed_latex_sync_sidecar `
+            -p zed_typst_sync_sidecar `
+            --bin zed `
+            --bin zed-pdf-sidecar `
+            --bin zed-latex-sync-sidecar `
+            --bin zed-typst-sync-sidecar
+
+      - name: Package Windows zip archive
+        shell: pwsh
+        run: |
+          $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $stage = "szed-$tag-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Force -Path "$stage/bin", "$stage/extensions" | Out-Null
+          Copy-Item "target/release/zed.exe" "$stage/bin/szed.exe"
+          Copy-Item "target/release/zed-pdf-sidecar.exe" "$stage/bin/"
+          Copy-Item "target/release/zed-latex-sync-sidecar.exe" "$stage/bin/"
+          Copy-Item "target/release/zed-typst-sync-sidecar.exe" "$stage/bin/"
+          Copy-Item -Recurse "extensions/pdf-viewer", "extensions/latex-sync", "extensions/typst-sync" "$stage/extensions/"
+          Copy-Item "SZED.md", "README.md", "assets/images/szed_logo.svg" "$stage/"
+
+          @'
+          $ErrorActionPreference = "Stop"
+          $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+          $extDir = Join-Path $env:LOCALAPPDATA "Zed\extensions\installed"
+          New-Item -ItemType Directory -Force -Path $extDir | Out-Null
+          foreach ($ext in @("pdf-viewer", "latex-sync", "typst-sync")) {
+              $dest = Join-Path $extDir $ext
+              if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+              Copy-Item -Recurse (Join-Path $scriptDir "extensions\$ext") $dest
+          }
+          Write-Host "Installed szed science extensions into $extDir"
+          Write-Host "Launch with: $scriptDir\bin\szed.exe"
+          '@ | Set-Content -Path "$stage/install-extensions.ps1" -Encoding UTF8
+
+          Compress-Archive -Path $stage -DestinationPath "$stage.zip" -Force
+          $hash = (Get-FileHash "$stage.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $stage.zip" | Set-Content -Path "$stage.zip.sha256" -Encoding ASCII
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: szed-x86_64-pc-windows-msvc
+          path: |
+            szed-*.zip
+            szed-*.zip.sha256
 
   release:
-    name: Publish GitHub Release
-    needs: build
+    name: Publish Draft GitHub Release
+    needs: [build-unix, build-windows]
+    if: always() && (needs.build-unix.result == 'success' || needs.build-windows.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
@@ -143,7 +342,7 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Create GitHub Release
+      - name: Create Draft GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
@@ -151,14 +350,16 @@ jobs:
           draft: true
           prerelease: true
           body: |
-            **szed (Scientific Zed)** is an experimental fork tracking upstream `zed/main` that prototypes a generic GPUI custom-view extension system and reference science extensions (PDF viewer, LaTeX SyncTeX, Typst live preview) for early testing and eventual upstream adoption by Zed.
+            **szed (Scientific Zed)** is an experimental fork tracking upstream `zed/main` that prototypes a generic GPUI custom-view extension system and reference science extensions (PDF viewer, LaTeX SyncTeX, Typst watch/preview, Jupyter notebooks) — built with the explicit goal of becoming part of main Zed.
 
-            ### Included in Each Archive
-            - `bin/szed` — Zed built with `extension_sidecar` + `extension_views`
-            - `bin/zed-pdf-sidecar`, `bin/zed-latex-sync-sidecar`, `bin/zed-typst-sync-sidecar`
-            - `extensions/{pdf-viewer,latex-sync,typst-sync}` + `install-extensions.sh`
+            ### Available Packages
+            - **Debian / Ubuntu / Pop!_OS / Mint**: `.deb` (`amd64`, `arm64`)
+            - **Fedora / RHEL / openSUSE**: `.rpm` (`x86_64`, `aarch64`)
+            - **Universal Linux (Arch, NixOS, etc.)**: `.tar.gz` (`x86_64`, `aarch64`)
+            - **macOS (Apple Silicon)**: `.tar.gz` (`aarch64-apple-darwin`)
+            - **Windows**: `.zip` (`x86_64-pc-windows-msvc`)
 
-            ### Quick Start
+            ### Quick Start (Tarball)
             ```bash
             tar -xzf szed-*.tar.gz
             cd szed-*/
@@ -167,16 +368,16 @@ jobs:
             ```
 
             ### Runtime Dependencies
-            Install the external tools required by the science extensions you plan to use:
-            - **PDF viewer**: `poppler-utils` (`pdftoppm`, `pdfinfo`, `pdftotext`)
-            - **LaTeX SyncTeX**: `synctex` (from TeX Live) and optionally `texlab`
-            - **Typst live preview**: `typst` and optionally `tinymist`
-
-            ### Experimental Jupyter Notebook Editor
-            To enable the experimental Jupyter notebook editor in release builds, launch `szed` with:
-            ```bash
-            LOCAL_NOTEBOOK_DEV=1 ./bin/szed
-            ```
+            - **PDF Viewer**: `poppler-utils` (`pdftoppm`, `pdfinfo`, `pdftotext`)
+            - **LaTeX SyncTeX**: `synctex` (TeX Live) and/or `texlab`
+            - **Typst**: `typst` and optionally `tinymist`
+            - **Experimental Jupyter Notebook Editor**: launch with `LOCAL_NOTEBOOK_DEV=1`
           files: |
             artifacts/szed-*.tar.gz
             artifacts/szed-*.tar.gz.sha256
+            artifacts/szed-*.deb
+            artifacts/szed-*.deb.sha256
+            artifacts/szed-*.rpm
+            artifacts/szed-*.rpm.sha256
+            artifacts/szed-*.zip
+            artifacts/szed-*.zip.sha256
