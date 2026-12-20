@@ -1,52 +1,80 @@
-> **szed (Scientific Zed)** — This fork tracks upstream `zed/main` and prototypes a generic GPUI custom-view extension system plus reference science extensions (PDF viewer, LaTeX SyncTeX, Typst live preview) for early testing and eventual upstream adoption by Zed. See [SZED.md](./SZED.md) for details.
+<p align="center">
+  <img src="./assets/images/szed_logo.svg" alt="szed (Scientific Zed) logo" width="104" height="104" />
+</p>
 
-# Zed
+<h1 align="center">szed (Scientific Zed)</h1>
 
-[![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)
-[![CI](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml/badge.svg)](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml)
-
-Welcome to Zed, a high-performance, multiplayer code editor from the creators of [Atom](https://github.com/atom/atom) and [Tree-sitter](https://github.com/tree-sitter/tree-sitter).
-
-![Zed screenshot](./assets/readme/screenshot.png)
+<p align="center">
+  An experimental fork of <a href="https://zed.dev">Zed</a> prototyping a <strong>generic GPUI custom-view extension system</strong> and <strong>scientific computing / academic writing workflows</strong> — built with the explicit goal of becoming part of main Zed.
+</p>
 
 ---
 
-### Installation
+## Clear Intent: Built to Be Upstreamed Into Main Zed
 
-On macOS, Linux, and Windows you can [download Zed directly](https://zed.dev/download) or install Zed via your local package manager ([macOS](https://zed.dev/docs/installation#macos)/[Linux](https://zed.dev/docs/linux#installing-via-a-package-manager)/[Windows](https://zed.dev/docs/windows#package-managers)).
+> **`szed` is not intended to be a permanent competing fork of Zed.**
+>
+> This repository exists for two reasons:
+> 1. **Let scientists and researchers test these workflows today** — native GPU-accelerated PDF viewing, bidirectional LaTeX SyncTeX, instant Typst live preview (`typst watch`), and JupyterLab-grade notebook ergonomics inside Zed.
+> 2. **Serve as a clean, modular reference implementation for upstream Zed** — demonstrating how Zed's extension system can support GPUI-native custom views, declarative themed chrome, language-agnostic sidecar workers (Rust, Python, Lua, Julia, Go, etc.), and WIT `v0.9.0` WASM callbacks, **with the goal that Zed's core team adopts, refines, or merges these capabilities into `zed-industries/zed`**.
 
-Other platforms are not yet available:
+To stay tightly synced with upstream Zed, `main` mirrors `zed-industries/zed` directly, core changes live in isolated new workspace crates (`extension_sidecar`, `extension_views`), and automated CI ([sync-upstream-zed.yml](./.github/workflows/sync-upstream-zed.yml)) tests merging every new upstream Zed release and drafts updated `szed` builds.
 
-- Web ([tracking discussion](https://github.com/zed-industries/zed/discussions/26195))
+---
 
-### Developing Zed
+## What's Inside
 
-- [Building Zed for macOS](./docs/src/development/macos.md)
-- [Building Zed for Linux](./docs/src/development/linux.md)
-- [Building Zed for Windows](./docs/src/development/windows.md)
+### 1. Generic Custom-View Extension Toolkit
+Built so **anyone** can write native GPUI views and workspace commands for Zed in **Rust/WASM, Python, Lua, Julia, Node, or Go** without touching Zed core:
+- **`crates/extension_sidecar`** — Reusable newline-delimited JSON-RPC 2.0 stdio transport, declarative GPUI-themed chrome (`UiNode`: toolbars, buttons, editable text inputs, badges, sidebars), tiled viewport canvas + interactive overlays (`HighlightRect`, `TextBox`, `LinkTarget`), bounded shared-memory tile transport (`ShmTileWriter` with strict path/size caps), and non-blocking off-thread process reaping.
+- **`crates/extension_views`** — GPUI-native `ExtensionViewItem` (`workspace::Item` + `ProjectItem`), viewport-driven lazy tile loading & GPU texture eviction, off-main-thread tile decoding (`background_spawn`), `ExtensionViewRegistry`, `ExtensionMessageBus`, and generic manifest-driven command dispatch.
+- **`crates/extension` / `extension_api` / `extension_host`** — Adds `[custom_views.*]`, `[commands.*]`, and `[sidecars.*]` to `extension.toml`, `ExtensionCustomViewProxy`, and backwards-compatible WIT `since_v0.9.0` bindings (leaving `since_v0.8.0` untouched).
 
-### Contributing
+### 2. Reference Science Extensions (Built on the Generic API)
+- **PDF Viewer** (`extensions/pdf-viewer` + `crates/zed_pdf_sidecar`) — Native GPUI PDF viewer (`*.pdf`) with swappable `PdfBackend` trait (raw P6 PPM Poppler backend, 4-worker parallel rendering, HiDPI-aware rasterization), `Ctrl+=`/`-`/`0`/`Ctrl+Scroll` zoom, live search, debounced reload preserving zoom & scroll, and `pdf.scroll_to` / `pdf.highlight` / `pdf.clicked` bus messaging.
+- **LaTeX SyncTeX** (`extensions/latex-sync` + `crates/zed_latex_sync_sidecar`) — Bidirectional forward search (`synctex` CLI + `texlab` fallback) and `Ctrl+Click` inverse search wired to `pdf-viewer`.
+- **Typst Live Preview & Watch** (`extensions/typst-sync` + `crates/zed_typst_sync_sidecar`) — Persistent `typst watch` background compilation (~15–40ms incremental recompiles) + `typst-preview://` live view + `tinymist` LSP sync.
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md) for ways you can contribute to Zed.
+### 3. Jupyter Notebook Ergonomics (`crates/repl/src/notebook`)
+- **Lossless save & clipboard** — Preserves full `nbformat` outputs (plots, tables, JSON, Markdown, stderr) and Markdown attachments across save and copy/cut/paste, marking clean only after write succeeds.
+- **Cell-type switcher dropdown** (`Code` / `Markdown` / `Raw`) right next to the Kernel Selector.
+- **Standard Jupyter Command-Mode shortcuts** (`Escape`): `a`/`b` (insert above/below), `m`/`y` (convert to Markdown/Code), `j`/`k` (navigate), `c`/`x`/`v` (copy/cut/paste cell), `Shift+M` (merge below), `i i` (interrupt), `0 0` (restart), plus `Run All Above`, `Run All Below`, and `Clear Cell Output`.
 
-Also... we're hiring! Check out our [jobs](https://zed.dev/jobs) page for open roles.
+---
 
-### Licensing
+## Quick Start
 
-Zed source code is licensed primarily under GPL-3.0-or-later, with Apache-2.0 components where marked.
+### Building from Source
+```bash
+cargo build --release --locked \
+  -p zed -p zed_pdf_sidecar -p zed_latex_sync_sidecar -p zed_typst_sync_sidecar \
+  --bin zed --bin zed-pdf-sidecar --bin zed-latex-sync-sidecar --bin zed-typst-sync-sidecar
+```
 
-License information for third party dependencies must be correctly provided for CI to pass.
+### Installing the Reference Science Extensions (Linux)
+```bash
+EXT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/zed/extensions/installed"
+mkdir -p "$EXT_DIR"
+ln -sfn "$PWD/extensions/pdf-viewer" "$EXT_DIR/pdf-viewer"
+ln -sfn "$PWD/extensions/latex-sync" "$EXT_DIR/latex-sync"
+ln -sfn "$PWD/extensions/typst-sync" "$EXT_DIR/typst-sync"
+```
 
-We use [`cargo-about`](https://github.com/EmbarkStudios/cargo-about) to automatically comply with open source licenses. If CI is failing, check the following:
+### Runtime Dependencies
+- **PDF Viewer**: `poppler-utils` (`pdftoppm`, `pdfinfo`, `pdftotext`)
+- **LaTeX SyncTeX**: `synctex` (from TeX Live) and/or `texlab`
+- **Typst**: `typst` and optionally `tinymist`
+- **Experimental Jupyter Notebook Editor** (in release builds): launch with `LOCAL_NOTEBOOK_DEV=1`
 
-- Is it showing a `no license specified` error for a crate you've created? If so, add `publish = false` under `[package]` in your crate's Cargo.toml.
-- Is the error `failed to satisfy license requirements` for a dependency? If so, first determine what license the project has and whether this system is sufficient to comply with this license's requirements. If you're unsure, ask a lawyer. Once you've verified that this system is acceptable add the license's SPDX identifier to the `accepted` array in `script/licenses/zed-licenses.toml`.
-- Is `cargo-about` unable to find the license for a dependency? If so, add a clarification field at the end of `script/licenses/zed-licenses.toml`, as specified in the [cargo-about book](https://embarkstudios.github.io/cargo-about/cli/generate/config.html#crate-configuration).
+### Running Tests
+```bash
+cargo test --locked \
+  -p extension_sidecar -p zed_pdf_sidecar -p zed_latex_sync_sidecar -p zed_typst_sync_sidecar \
+  -p extension -p extension_host -p repl --lib
+```
 
-## Sponsorship
+---
 
-Zed is developed by **Zed Industries, Inc.**, a for-profit company.
+## Licensing & Upstream Attribution
 
-If you’d like to financially support the project, you can do so via GitHub Sponsors.
-Sponsorships go directly to Zed Industries and are used as general company revenue.
-There are no perks or entitlements associated with sponsorship.
+`szed` is derived from [Zed](https://github.com/zed-industries/zed) and retains Zed's GPL-3.0-or-later / Apache-2.0 licensing. All credit for Zed and GPUI belongs to Zed Industries and the Zed community. See [SZED.md](./SZED.md) for architecture notes and [CONTRIBUTING.md](./CONTRIBUTING.md) for upstream contribution guidelines.
