@@ -18,7 +18,7 @@
 > 1. **Let scientists and researchers test these workflows today** — native GPU-accelerated PDF viewing, bidirectional LaTeX SyncTeX, instant Typst live preview (`typst watch`), and JupyterLab-grade notebook ergonomics inside Zed.
 > 2. **Serve as a clean, modular reference implementation for upstream Zed** — demonstrating how Zed's extension system can support GPUI-native custom views, declarative themed chrome, language-agnostic sidecar workers (Rust, Python, Lua, Julia, Go, etc.), and WIT `v0.9.0` WASM callbacks, **with the goal that Zed's core team adopts, refines, or merges these capabilities into `zed-industries/zed`**.
 
-To stay tightly synced with upstream Zed, `main` mirrors `zed-industries/zed` directly, core changes live in isolated new workspace crates (`extension_sidecar`, `extension_views`), and automated CI ([sync-upstream-zed.yml](./.github/workflows/sync-upstream-zed.yml)) tests merging every new upstream Zed release and drafts updated `szed` builds.
+To stay tightly synced with upstream Zed, core changes live in isolated new workspace crates (`extension_sidecar`, `extension_views`), and automated CI ([sync-upstream-zed.yml](./.github/workflows/sync-upstream-zed.yml)) tests merging every new upstream Zed release into `main` and drafts updated `szed` builds.
 
 ---
 
