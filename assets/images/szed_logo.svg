@@ -1,11 +1,46 @@
-<svg width="112" height="112" viewBox="0 0 112 112" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <!-- Subtle scientific orbital ring wrapping the Zed mark -->
-  <ellipse cx="56" cy="56" rx="50" ry="20" transform="rotate(-32 56 56)" stroke="#3B82F6" stroke-width="3.5" stroke-opacity="0.85"/>
-  <!-- Zed geometric Z mark (scaled cleanly inside the orbital) -->
-  <g transform="translate(20, 20) scale(0.75)">
-    <path fill-rule="evenodd" clip-rule="evenodd" d="M9 6C7.34315 6 6 7.34315 6 9V75H0V9C0 4.02944 4.02944 0 9 0H89.3787C93.3878 0 95.3955 4.84715 92.5607 7.68198L43.0551 57.1875H57V51H63V58.6875C63 61.1728 60.9853 63.1875 58.5 63.1875H37.0551L26.7426 73.5H73.5V36H79.5V73.5C79.5 76.8137 76.8137 79.5 73.5 79.5H20.7426L10.2426 90H87C88.6569 90 90 88.6569 90 87V21H96V87C96 91.9706 91.9706 96 87 96H6.62132C2.61224 96 0.604504 91.1529 3.43934 88.318L52.7574 39H39V45H33V37.5C33 35.0147 35.0147 33 37.5 33H58.7574L69.2574 22.5H22.5V60H16.5V22.5C16.5 19.1863 19.1863 16.5 22.5 16.5H75.2574L85.7574 6H9Z" fill="#0F172A"/>
+<svg width="128" height="128" viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="szed-bg" x1="12" y1="10" x2="116" y2="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="szed-orbit-a" x1="14" y1="36" x2="114" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="szed-orbit-b" x1="114" y1="36" x2="14" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded emblem background (crisp on both light and dark themes) -->
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#szed-bg)" stroke="#334155" stroke-width="2"/>
+
+  <!-- Subtle scientific coordinate grid ticks -->
+  <g stroke="#334155" stroke-width="1" stroke-opacity="0.55">
+    <line x1="64" y1="14" x2="64" y2="20"/>
+    <line x1="64" y1="108" x2="64" y2="114"/>
+    <line x1="14" y1="64" x2="20" y2="64"/>
+    <line x1="108" y1="64" x2="114" y2="64"/>
   </g>
-  <!-- Orbital electron accent node -->
-  <circle cx="98" cy="30" r="6" fill="#3B82F6"/>
-  <circle cx="98" cy="30" r="2.5" fill="#FFFFFF"/>
+
+  <!-- Dual atomic orbital rings -->
+  <ellipse cx="64" cy="64" rx="48" ry="20" transform="rotate(-32 64 64)" stroke="url(#szed-orbit-a)" stroke-width="2.75" stroke-opacity="0.9"/>
+  <ellipse cx="64" cy="64" rx="48" ry="20" transform="rotate(32 64 64)" stroke="url(#szed-orbit-b)" stroke-width="2.75" stroke-opacity="0.9"/>
+
+  <!-- Zed geometric Z mark (nucleus) -->
+  <g transform="translate(35, 35) scale(0.604)">
+    <path fill-rule="evenodd" clip-rule="evenodd" d="M9 6C7.34315 6 6 7.34315 6 9V75H0V9C0 4.02944 4.02944 0 9 0H89.3787C93.3878 0 95.3955 4.84715 92.5607 7.68198L43.0551 57.1875H57V51H63V58.6875C63 61.1728 60.9853 63.1875 58.5 63.1875H37.0551L26.7426 73.5H73.5V36H79.5V73.5C79.5 76.8137 76.8137 79.5 73.5 79.5H20.7426L10.2426 90H87C88.6569 90 90 88.6569 90 87V21H96V87C96 91.9706 91.9706 96 87 96H6.62132C2.61224 96 0.604504 91.1529 3.43934 88.318L52.7574 39H39V45H33V37.5C33 35.0147 35.0147 33 37.5 33H58.7574L69.2574 22.5H22.5V60H16.5V22.5C16.5 19.1863 19.1863 16.5 22.5 16.5H75.2574L85.7574 6H9Z" fill="#F8FAFC"/>
+  </g>
+
+  <!-- Electron nodes on the orbitals -->
+  <circle cx="105" cy="39" r="5.5" fill="#38BDF8"/>
+  <circle cx="105" cy="39" r="2.2" fill="#FFFFFF"/>
+
+  <circle cx="23" cy="39" r="4.5" fill="#22D3EE"/>
+  <circle cx="23" cy="39" r="1.8" fill="#FFFFFF"/>
+
+  <circle cx="64" cy="101" r="4" fill="#818CF8"/>
+  <circle cx="64" cy="101" r="1.6" fill="#FFFFFF"/>
 </svg>
