@@ -764,6 +764,7 @@
       "ctrl-shift-g": "git_panel::ToggleFocus",
       "cmd-shift-d": "debug_panel::ToggleFocus",
       "cmd-?": "agent::ToggleFocus",
+      "cmd-ctrl-o": "orca_panel::ToggleFocus",
       "cmd-alt-s": "workspace::SaveAll",
       "cmd-k n": "encoding_selector::Toggle",
       "cmd-k m": "language_selector::Toggle",
@@ -1835,6 +1836,15 @@
       "cmd-shift-left": ["tabular_data::ExtendSelection", { "direction": "left", "unit": "edge" }],
       "cmd-shift-right": ["tabular_data::ExtendSelection", { "direction": "right", "unit": "edge" }],
       "escape": "tabular_data::ClearSelection",
+    },
+  },
+  {
+    "context": "OrcaPanelComposer",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "orca_panel::SendMessage",
+      "shift-enter": "editor::Newline",
+      "cmd-enter": "orca_panel::SendMessageNow",
     },
   },
 ]

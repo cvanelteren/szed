@@ -28,6 +28,9 @@ To make upstreaming and tracking `zed/main` as painless as possible, the core ch
 - **`extensions/latex-sync` + `crates/zed_latex_sync_sidecar`** — Bidirectional LaTeX SyncTeX forward & inverse search (`synctex` CLI + `texlab` LSP fallback) wired to `pdf-viewer` via the extension message bus.
 - **`extensions/typst-sync` + `crates/zed_typst_sync_sidecar`** — Live `typst-preview://` custom view (`typst compile` + `tinymist` LSP bidirectional cursor/click sync) with error-preserving recompilation on save.
 
+### Orca Chat Integration
+- **`crates/orca_panel`** — Native GPUI dock panel (`Orca Chats`, `Ctrl+Alt+O` / `Cmd+Ctrl+O`) connecting directly to the local Orca CLI/runtime (`orca-ide status`, `agent list/read/send/installed/launch --json`) to browse active and recent Orca sessions, filter by workspace/state/query, read live Markdown transcripts with grouped tool calls, launch new Orca chats, attach active editor file/line references, and send or `--now`-steer replies without leaving `szed`.
+
 ## Quick Start
 
 ```bash

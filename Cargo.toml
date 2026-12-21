@@ -266,6 +266,7 @@ members = [
 
     "crates/extension_sidecar",
     "crates/extension_views",
+    "crates/orca_panel",
     "crates/zed_latex_sync_sidecar",
     "crates/zed_pdf_sidecar",
     "crates/zed_typst_sync_sidecar",
@@ -517,6 +518,7 @@ ztracing_macro = { path = "crates/ztracing_macro" }
 
 extension_sidecar = { path = "crates/extension_sidecar" }
 extension_views = { path = "crates/extension_views" }
+orca_panel = { path = "crates/orca_panel" }
 
 #
 # GPUI crates

@@ -52,6 +52,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
     }
 
     view_items.extend([
+        MenuItem::action("Orca Chats", orca_panel::ToggleFocus),
         MenuItem::action("Git Panel", git_panel::ToggleFocus),
         MenuItem::separator(),
         MenuItem::action("Diagnostics", diagnostics::Deploy),

@@ -720,6 +720,7 @@ fn main() {
         editor::init(cx);
         image_viewer::init(cx);
         extension_views::init_workspace(cx);
+        orca_panel::init(cx);
         repl::notebook::init(cx);
         diagnostics::init(cx);
 
