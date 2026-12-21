@@ -53,12 +53,26 @@ jobs:
           if git rev-parse "refs/tags/${SZED_TAG}" >/dev/null 2>&1; then
             echo "Tag ${SZED_TAG} already exists; nothing to do."
             echo "should_release=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "New upstream release detected: ${UPSTREAM_TAG} -> ${SZED_TAG}"
-            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
 
-      - name: Fetch upstream Zed & attempt merge
+          # Guard against older upstream release branches (e.g. v1.33.0 when szed is based on 1.35.0-dev).
+          CURRENT_ZED_VER="$(grep -m1 '^version = ' crates/zed/Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')"
+          UPSTREAM_VER="${UPSTREAM_TAG#v}"
+          if [ -z "${INPUT_TAG}" ] && [ "$(printf '%s\n%s\n' "${UPSTREAM_VER}" "${CURRENT_ZED_VER}" | sort -V | tail -n1)" = "${CURRENT_ZED_VER}" ] && [ "${UPSTREAM_VER}" != "${CURRENT_ZED_VER}" ]; then
+            echo "Upstream release ${UPSTREAM_TAG} is older than current szed base (${CURRENT_ZED_VER}); skipping."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "New upstream release detected: ${UPSTREAM_TAG} (current base: ${CURRENT_ZED_VER}) -> ${SZED_TAG}"
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        if: steps.check.outputs.should_release == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Fetch upstream Zed & attempt merge (auto-resolving Cargo.lock)
         if: steps.check.outputs.should_release == 'true'
         id: merge
         continue-on-error: true
@@ -67,7 +81,28 @@ jobs:
           git config user.email "szed-sync-bot[bot]@users.noreply.github.com"
           git remote add upstream https://github.com/zed-industries/zed.git
           git fetch upstream tag "${{ steps.check.outputs.upstream_tag }}" --no-tags
-          git merge --no-edit "refs/tags/${{ steps.check.outputs.upstream_tag }}"
+
+          if git merge --no-edit "refs/tags/${{ steps.check.outputs.upstream_tag }}"; then
+            echo "Clean merge succeeded."
+            exit 0
+          fi
+
+          CONFLICTS="$(git diff --name-only --diff-filter=U)"
+          echo "Merge conflicts detected:"
+          echo "${CONFLICTS}"
+
+          # If ONLY Cargo.lock conflicted, take upstream's lockfile and re-lock workspace crates.
+          if [ "${CONFLICTS}" = "Cargo.lock" ]; then
+            echo "Only Cargo.lock conflicted; regenerating Cargo.lock cleanly..."
+            git checkout --theirs Cargo.lock
+            cargo metadata --format-version 1 >/dev/null
+            git add Cargo.lock
+            git commit --no-edit
+            echo "Auto-resolved Cargo.lock conflict cleanly."
+            exit 0
+          fi
+
+          exit 1
 
       - name: Report merge conflict via GitHub Issue
         if: steps.check.outputs.should_release == 'true' && steps.merge.outcome == 'failure'
@@ -75,6 +110,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           CONFLICTS="$(git diff --name-only --diff-filter=U || true)"
+          echo "::error::Automated merge of upstream Zed ${{ steps.check.outputs.upstream_tag }} failed with conflicts: ${CONFLICTS}"
           gh issue create \
             --title "Upstream sync conflict with Zed ${{ steps.check.outputs.upstream_tag }}" \
             --body "$(printf 'Automated merge of upstream Zed `%s` into `%s` failed with conflicts:\n\n```\n%s\n```\n\nRun `git fetch zed && git rebase %s` locally to resolve.' "${{ steps.check.outputs.upstream_tag }}" "${{ inputs.szed_branch || 'main' }}" "${CONFLICTS}" "${{ steps.check.outputs.upstream_tag }}")" || true
@@ -85,10 +121,6 @@ jobs:
         run: |
           sudo ./script/linux
           sudo apt-get install -y mold clang
-
-      - name: Install Rust toolchain
-        if: steps.check.outputs.should_release == 'true' && steps.merge.outcome == 'success'
-        uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo build artifacts
         if: steps.check.outputs.should_release == 'true' && steps.merge.outcome == 'success'

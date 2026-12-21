@@ -80,7 +80,8 @@ jobs:
           if [ -n "${{ inputs.tag }}" ]; then
             TAG="${{ inputs.tag }}"
           fi
-          STAGE="szed-${TAG}-${{ matrix.target }}"
+          VER="${TAG#szed-}"
+          STAGE="szed-${VER}-${{ matrix.target }}"
           mkdir -p "${STAGE}/bin" "${STAGE}/extensions"
 
           cp target/release/zed "${STAGE}/bin/szed"
@@ -124,7 +125,8 @@ jobs:
           if [ -n "${{ inputs.tag }}" ]; then
             TAG="${{ inputs.tag }}"
           fi
-          STAGE="szed-${TAG}-${{ matrix.target }}"
+          VER="${TAG#szed-}"
+          STAGE="szed-${VER}-${{ matrix.target }}"
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "${TMP_DIR}"' EXIT
           tar -xzf "${STAGE}.tar.gz" -C "${TMP_DIR}"
@@ -190,7 +192,8 @@ jobs:
            with the goal of upstream adoption by Zed.
           EOF
 
-          DEB_FILE="szed-${TAG}-linux-${{ matrix.deb_arch }}.deb"
+          VER="${TAG#szed-}"
+          DEB_FILE="szed-${VER}-linux-${{ matrix.deb_arch }}.deb"
           dpkg-deb --build --root-owner-group "${DEB_ROOT}" "${DEB_FILE}"
           sha256sum "${DEB_FILE}" > "${DEB_FILE}.sha256"
 
@@ -248,7 +251,8 @@ jobs:
 
           rpmbuild --define "_topdir ${RPM_TOP}" --define "_build_id_links none" -bb "${RPM_TOP}/SPECS/szed.spec"
           RPM_OUT="$(find "${RPM_TOP}/RPMS" -name '*.rpm' | head -n 1)"
-          RPM_FILE="szed-${TAG}-linux-${{ matrix.rpm_arch }}.rpm"
+          VER="${TAG#szed-}"
+          RPM_FILE="szed-${VER}-linux-${{ matrix.rpm_arch }}.rpm"
           cp "${RPM_OUT}" "${RPM_FILE}"
           sha256sum "${RPM_FILE}" > "${RPM_FILE}.sha256"
 
@@ -295,7 +299,8 @@ jobs:
         shell: pwsh
         run: |
           $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
-          $stage = "szed-$tag-x86_64-pc-windows-msvc"
+          $ver = $tag -replace '^szed-', ''
+          $stage = "szed-$ver-x86_64-pc-windows-msvc"
           New-Item -ItemType Directory -Force -Path "$stage/bin", "$stage/extensions" | Out-Null
           Copy-Item "target/release/zed.exe" "$stage/bin/szed.exe"
           Copy-Item "target/release/zed-pdf-sidecar.exe" "$stage/bin/"
