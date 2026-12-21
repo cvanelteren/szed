@@ -44,7 +44,11 @@ jobs:
           if [ -n "${INPUT_TAG}" ]; then
             UPSTREAM_TAG="${INPUT_TAG}"
           else
-            UPSTREAM_TAG="$(curl -fsSL https://api.github.com/repos/zed-industries/zed/releases/latest | jq -r '.tag_name')"
+            UPSTREAM_TAG="$(gh api repos/zed-industries/zed/releases/latest --jq '.tag_name')"
+          fi
+          if [ -z "${UPSTREAM_TAG}" ] || [ "${UPSTREAM_TAG}" = "null" ]; then
+            echo "Failed to resolve upstream Zed release tag."
+            exit 1
           fi
           SZED_TAG="szed-${UPSTREAM_TAG}"
           echo "upstream_tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
