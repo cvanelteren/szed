@@ -20,7 +20,7 @@
 > 1. **Let scientists and researchers test these workflows today** — native GPU-accelerated PDF viewing, bidirectional LaTeX SyncTeX, instant Typst live preview (`typst watch`), and JupyterLab-grade notebook ergonomics inside Zed.
 > 2. **Serve as a clean, modular reference implementation for upstream Zed** — demonstrating how Zed's extension system can support GPUI-native custom views, declarative themed chrome, language-agnostic sidecar workers (Rust, Python, Lua, Julia, Go, etc.), and WIT `v0.9.0` WASM callbacks, **with the goal that Zed's core team adopts, refines, or merges these capabilities into `zed-industries/zed`**.
 
-To stay tightly synced with upstream Zed, core changes live in isolated new workspace crates (`extension_sidecar`, `extension_views`), and automated CI ([sync-upstream-zed.yml](./.github/workflows/sync-upstream-zed.yml)) tests merging every new upstream Zed release into `main` and drafts updated `szed` builds.
+To stay tightly synced with upstream Zed, core changes live in isolated new workspace crates (`extension_sidecar`, `extension_views`, `orca_panel`), and automated CI ([sync-upstream-zed.yml](./.github/workflows/sync-upstream-zed.yml)) tests merging every new upstream Zed release into `main` and drafts updated `szed` builds.
 
 ---
 
@@ -41,6 +41,30 @@ Built so **anyone** can write native GPUI views and workspace commands for Zed i
 - **Lossless save & clipboard** — Preserves full `nbformat` outputs (plots, tables, JSON, Markdown, stderr) and Markdown attachments across save and copy/cut/paste, marking clean only after write succeeds.
 - **Cell-type switcher dropdown** (`Code` / `Markdown` / `Raw`) right next to the Kernel Selector.
 - **Standard Jupyter Command-Mode shortcuts** (`Escape`): `a`/`b` (insert above/below), `m`/`y` (convert to Markdown/Code), `j`/`k` (navigate), `c`/`x`/`v` (copy/cut/paste cell), `Shift+M` (merge below), `i i` (interrupt), `0 0` (restart), plus `Run All Above`, `Run All Below`, and `Clear Cell Output`.
+
+### 4. Native Orca Chats Dock Panel (`crates/orca_panel`)
+- **Direct local Orca connection** — Native GPUI dock panel (`Orca Chats`, View menu or dock icon) connecting directly to the local Orca CLI/runtime (`orca-ide status`, `agent list/read/send/installed/launch --json`).
+- **Workspace & state filtering** — Browse active and recent Orca sessions, toggle workspace-scoped filtering, and filter by status (`Chats` / `Working` / `All`) or text search.
+- **Live Markdown transcripts & composer** — Read live Markdown transcripts with grouped tool calls, attach active editor file/line references, launch new Orca chats from the inline launcher bar, and send replies or `--now`-steer running turns directly from `szed`.
+
+---
+
+## Screenshots
+
+### Orca Chats Dock Panel
+![Orca Chats dock panel in szed](./assets/szed/orca-panel.png)
+
+<details>
+<summary>Inline New Orca Chat launcher</summary>
+
+![Inline New Orca Chat launcher in szed](./assets/szed/orca-panel-new-chat.png)
+
+</details>
+
+### Science Extensions & Notebooks
+| Native GPUI PDF Viewer | Typst Live Preview (`typst watch`) | Jupyter Notebook Editor |
+| :---: | :---: | :---: |
+| ![PDF viewer](./assets/szed/pdf-viewer.png) | ![Typst live preview](./assets/szed/typst-watch.png) | ![Jupyter notebook](./assets/szed/notebook.png) |
 
 ---
 
@@ -72,7 +96,7 @@ ln -sfn "$PWD/extensions/typst-sync" "$EXT_DIR/typst-sync"
 ```bash
 cargo test --locked \
   -p extension_sidecar -p zed_pdf_sidecar -p zed_latex_sync_sidecar -p zed_typst_sync_sidecar \
-  -p extension -p extension_host -p repl --lib
+  -p extension -p extension_host -p repl -p orca_panel --lib
 ```
 
 ---
