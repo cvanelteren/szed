@@ -1016,3 +1016,27 @@ pub mod git_panel {
         ]
     );
 }
+
+pub mod orca_panel {
+    use gpui::{Action, actions};
+    use schemars::JsonSchema;
+    use serde::Deserialize;
+
+    actions!(
+        orca_panel,
+        [
+            /// Inserts the selected text (or current editor excerpt) into the active Orca chat composer.
+            AddSelectionToChat,
+        ]
+    );
+
+    /// Sends the selected text (or current editor excerpt) directly to the active Orca chat.
+    #[derive(PartialEq, Clone, Default, Debug, Deserialize, JsonSchema, Action)]
+    #[action(namespace = orca_panel)]
+    #[serde(deny_unknown_fields)]
+    pub struct SendSelectionToChat {
+        /// Optional prompt or comment to prepend before the selected excerpt.
+        #[serde(default)]
+        pub prompt: Option<String>,
+    }
+}

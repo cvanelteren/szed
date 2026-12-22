@@ -29,7 +29,14 @@ use workspace::item::ItemBufferKind;
 use workspace::{
     ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView, Workspace, item::ItemHandle,
 };
-use zed_actions::{agent::AddSelectionToThread, outline::ToggleOutline};
+use zed_actions::{
+    agent::AddSelectionToThread,
+    orca_panel::{
+        AddSelectionToChat as AddSelectionToOrcaChat,
+        SendSelectionToChat as SendSelectionToOrcaChat,
+    },
+    outline::ToggleOutline,
+};
 
 const MAX_CODE_ACTION_MENU_LINES: u32 = 16;
 
@@ -273,6 +280,23 @@ impl Render for QuickActionBar {
                                     Box::new(AddSelectionToThread),
                                 )
                             })
+                            .separator()
+                            .action(
+                                if has_selection {
+                                    "Add Selection to Orca Chat"
+                                } else {
+                                    "Add Excerpt to Orca Chat"
+                                },
+                                Box::new(AddSelectionToOrcaChat),
+                            )
+                            .action(
+                                if has_selection {
+                                    "Send Selection to Orca Chat"
+                                } else {
+                                    "Send Excerpt to Orca Chat"
+                                },
+                                Box::new(SendSelectionToOrcaChat::default()),
+                            )
                             .separator()
                             .action("Go to Symbol", Box::new(ToggleOutline))
                             .action("Go to Line/Column", Box::new(ToggleGoToLine))

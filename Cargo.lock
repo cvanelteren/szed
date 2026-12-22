@@ -13038,11 +13038,13 @@ dependencies = [
  "serde_json",
  "settings",
  "smol",
+ "text",
  "theme",
  "theme_settings",
  "ui",
  "util",
  "workspace",
+ "zed_actions",
 ]
 
 [[package]]

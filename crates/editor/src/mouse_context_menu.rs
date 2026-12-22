@@ -13,6 +13,9 @@ use std::ops::Range;
 use text::PointUtf16;
 use workspace::OpenInTerminal;
 use zed_actions::agent::AddSelectionToThread;
+use zed_actions::orca_panel::{
+    AddSelectionToChat as AddSelectionToOrcaChat, SendSelectionToChat as SendSelectionToOrcaChat,
+};
 use zed_actions::preview::{
     markdown::OpenPreview as OpenMarkdownPreview, svg::OpenPreview as OpenSvgPreview,
 };
@@ -293,6 +296,19 @@ pub fn deploy_context_menu(
                 )
                 .when(!disable_ai && has_selections, |this| {
                     this.action("Add to Agent Thread", Box::new(AddSelectionToThread))
+                })
+                .when(has_selections, |this| {
+                    this.action(
+                        "Add Selection to Orca Chat",
+                        Box::new(AddSelectionToOrcaChat),
+                    )
+                    .action(
+                        "Send Selection to Orca Chat",
+                        Box::new(SendSelectionToOrcaChat::default()),
+                    )
+                })
+                .when(!has_selections, |this| {
+                    this.action("Add Excerpt to Orca Chat", Box::new(AddSelectionToOrcaChat))
                 })
                 .separator()
                 .action("Cut", Box::new(Cut))

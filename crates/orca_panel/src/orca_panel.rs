@@ -4,17 +4,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use collections::HashMap;
-use editor::{Editor, EditorEvent, ToPoint as _};
+use collections::{HashMap, HashSet};
+use editor::{Editor, EditorEvent, ToPoint as _, actions::MoveToEnd};
 use gpui::{
-    Action, AnyElement, App, AppContext as _, ClipboardItem, Context, ElementId, Entity,
+    Action, AnyElement, App, AppContext as _, ClipboardItem, Context, ElementId, Entity, EntityId,
     EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyContext,
     ParentElement, Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
     Styled, Subscription, Task, WeakEntity, Window, actions, div, px,
 };
 use language::LanguageRegistry;
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
-use project::ProjectPath;
+use project::{Project, ProjectPath};
+use text::{Point as TextPoint, ToOffset as _, ToPoint as _};
 use theme::ActiveTheme as _;
 use ui::{
     Button, ButtonSize, ButtonStyle, Color, Icon, IconButton, IconName, IconSize, Label, LabelSize,
@@ -25,6 +26,7 @@ use workspace::{
     Workspace,
     dock::{DockPosition, Panel, PanelEvent},
 };
+pub use zed_actions::orca_panel::{AddSelectionToChat, SendSelectionToChat};
 
 use crate::client::{
     CliOrcaTransport, DEFAULT_TRANSCRIPT_LIMIT, DisplayTranscriptItem, MAX_TRANSCRIPT_LIMIT,
@@ -38,6 +40,9 @@ const DEFAULT_PANEL_HEIGHT: Pixels = px(360.);
 const MIN_PANEL_WIDTH: Pixels = px(320.);
 const FAST_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_EXCERPT_CHARS: usize = 24_000;
+const MAX_FALLBACK_FILE_LINES: u32 = 120;
+const FALLBACK_CONTEXT_RADIUS_LINES: u32 = 20;
 
 actions!(
     orca_panel,
@@ -79,8 +84,62 @@ pub fn init(cx: &mut App) {
         workspace.register_action(|workspace, _: &Toggle, window, cx| {
             workspace.toggle_panel_focus::<OrcaPanel>(window, cx);
         });
+        workspace.register_action(|workspace, _: &AddSelectionToChat, window, cx| {
+            let Some(panel) = workspace.panel::<OrcaPanel>(cx) else {
+                return;
+            };
+            let active_editor = workspace
+                .active_item(cx)
+                .and_then(|item| item.act_as::<Editor>(cx));
+            workspace.reveal_panel::<OrcaPanel>(window, cx);
+            panel.update(cx, |panel, cx| {
+                if let Some(editor) = active_editor {
+                    panel.add_selection_from_editor(&editor, window, cx);
+                } else {
+                    panel.status_notice = Some(StatusNotice {
+                        message: "No active editor to copy a selection or excerpt from."
+                            .to_string(),
+                        is_error: false,
+                    });
+                    cx.notify();
+                }
+            });
+        });
+        workspace.register_action(|workspace, action: &SendSelectionToChat, window, cx| {
+            let Some(panel) = workspace.panel::<OrcaPanel>(cx) else {
+                return;
+            };
+            let active_editor = workspace
+                .active_item(cx)
+                .and_then(|item| item.act_as::<Editor>(cx));
+            let prompt = action.prompt.clone();
+            workspace.reveal_panel::<OrcaPanel>(window, cx);
+            panel.update(cx, |panel, cx| {
+                if let Some(editor) = active_editor {
+                    panel.send_selection_from_editor(&editor, prompt.as_deref(), window, cx);
+                } else {
+                    panel.status_notice = Some(StatusNotice {
+                        message: "No active editor to send a selection or excerpt from."
+                            .to_string(),
+                        is_error: false,
+                    });
+                    cx.notify();
+                }
+            });
+        });
     })
     .detach();
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorSelectionExcerpt {
+    pub path_label: Option<String>,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub language: Option<String>,
+    pub text: String,
+    pub is_truncated: bool,
+    pub omitted_chars: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,7 +271,7 @@ impl OrcaPanel {
         });
 
         let composer_editor = cx.new(|cx| {
-            let mut editor = Editor::auto_height(2, 6, window, cx);
+            let mut editor = Editor::auto_height(2, 8, window, cx);
             editor.set_placeholder_text(
                 "Reply to Orca chat… (Enter to send, Shift+Enter for newline)",
                 window,
@@ -709,12 +768,28 @@ impl OrcaPanel {
             editor.clear(window, cx);
         });
 
-        let session_id = session.orca_session_id;
+        self.dispatch_message_to_selected_session(
+            session.orca_session_id,
+            trimmed,
+            steer_now,
+            window,
+            cx,
+        );
+    }
+
+    fn dispatch_message_to_selected_session(
+        &mut self,
+        session_id: String,
+        message: String,
+        steer_now: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.sending_message = true;
         self.status_notice = None;
         self.pending_outbound.push(PendingOutboundMessage {
             session_id: session_id.clone(),
-            text: trimmed.clone(),
+            text: message.clone(),
             status_label: if steer_now {
                 "Steering…".to_string()
             } else {
@@ -728,7 +803,7 @@ impl OrcaPanel {
         let transport = Arc::clone(&self.transport);
         self._send_task = Some(cx.spawn_in(window, async move |this, cx| {
             let session_id_for_send = session_id.clone();
-            let text_for_send = trimmed.clone();
+            let text_for_send = message.clone();
             let result = cx
                 .background_spawn(async move {
                     transport
@@ -749,7 +824,7 @@ impl OrcaPanel {
                             }
                         });
                         for pending in &mut panel.pending_outbound {
-                            if pending.session_id == session_id && pending.text == trimmed {
+                            if pending.session_id == session_id && pending.text == message {
                                 pending.status_label = receipt_label.clone();
                             }
                         }
@@ -764,11 +839,12 @@ impl OrcaPanel {
                     }
                     Err(err) => {
                         panel.pending_outbound.retain(|pending| {
-                            !(pending.session_id == session_id && pending.text == trimmed)
+                            !(pending.session_id == session_id && pending.text == message)
                         });
                         if panel.composer_editor.read(cx).text(cx).trim().is_empty() {
                             panel.composer_editor.update(cx, |editor, cx| {
-                                editor.set_text(trimmed.clone(), window, cx);
+                                editor.set_text(message.clone(), window, cx);
+                                editor.move_to_end(&MoveToEnd, window, cx);
                             });
                         }
                         panel.status_notice = Some(StatusNotice {
@@ -891,6 +967,158 @@ impl OrcaPanel {
         }));
     }
 
+    fn active_editor(&self, cx: &App) -> Option<Entity<Editor>> {
+        let workspace = self.workspace.upgrade()?;
+        workspace
+            .read(cx)
+            .active_item(cx)
+            .and_then(|item| item.act_as::<Editor>(cx))
+    }
+
+    fn workspace_project(&self, cx: &App) -> Option<Entity<Project>> {
+        self.workspace
+            .upgrade()
+            .map(|workspace| workspace.read(cx).project().clone())
+    }
+
+    pub fn insert_active_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_editor(cx) else {
+            self.status_notice = Some(StatusNotice {
+                message: "No active editor to copy a selection or excerpt from.".to_string(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        };
+        self.add_selection_from_editor(&editor, window, cx);
+    }
+
+    pub fn add_selection_from_editor(
+        &mut self,
+        editor: &Entity<Editor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self.workspace_project(cx);
+        let excerpts = extract_excerpts_from_editor(editor, project.as_ref(), cx);
+        if excerpts.is_empty() {
+            self.status_notice = Some(StatusNotice {
+                message: "No selected text or file content to insert from the active editor."
+                    .to_string(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        }
+
+        let formatted = format_excerpts_for_chat(&excerpts);
+        let existing = self.composer_editor.read(cx).text(cx);
+        let updated = if existing.trim().is_empty() {
+            format!("{formatted}\n\n")
+        } else {
+            format!("{}\n\n{formatted}\n\n", existing.trim_end())
+        };
+
+        self.composer_editor.update(cx, |composer, cx| {
+            composer.set_text(updated, window, cx);
+            composer.move_to_end(&MoveToEnd, window, cx);
+            window.focus(&composer.focus_handle(cx), cx);
+        });
+
+        let summary = summarize_excerpts(&excerpts);
+        self.status_notice = Some(StatusNotice {
+            message: if self.selected_session().is_some() {
+                format!("Inserted {summary} into composer — add a note or press Enter to send.")
+            } else {
+                format!("Inserted {summary} into composer. Select an Orca chat to send.")
+            },
+            is_error: false,
+        });
+        cx.notify();
+    }
+
+    pub fn send_selection_from_editor(
+        &mut self,
+        editor: &Entity<Editor>,
+        prompt: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self.workspace_project(cx);
+        let excerpts = extract_excerpts_from_editor(editor, project.as_ref(), cx);
+        if excerpts.is_empty() {
+            self.status_notice = Some(StatusNotice {
+                message: "No selected text or file content to send from the active editor."
+                    .to_string(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        }
+
+        let formatted = format_excerpts_for_chat(&excerpts);
+        let existing_composer = self.composer_editor.read(cx).text(cx);
+        let payload = compose_message_with_excerpt(prompt, &existing_composer, &formatted);
+
+        if self.sending_message {
+            self.place_text_in_composer_and_focus(payload, window, cx);
+            self.status_notice = Some(StatusNotice {
+                message: "Another message is currently sending — excerpt placed in composer."
+                    .to_string(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        }
+
+        let Some(session) = self.selected_session().cloned() else {
+            self.place_text_in_composer_and_focus(payload, window, cx);
+            self.status_notice = Some(StatusNotice {
+                message: "No Orca chat is currently selected — excerpt placed in composer. Select a chat and press Enter to send."
+                    .to_string(),
+                is_error: true,
+            });
+            cx.notify();
+            return;
+        };
+
+        if !session.kind.is_chat() {
+            self.place_text_in_composer_and_focus(payload, window, cx);
+            self.status_notice = Some(StatusNotice {
+                message: "Direct replies are supported for Orca chat sessions (terminal sessions are read-only here). Excerpt placed in composer."
+                    .to_string(),
+                is_error: true,
+            });
+            cx.notify();
+            return;
+        }
+
+        self.composer_editor.update(cx, |composer, cx| {
+            composer.clear(window, cx);
+        });
+
+        self.dispatch_message_to_selected_session(
+            session.orca_session_id,
+            payload,
+            self.steer_now,
+            window,
+            cx,
+        );
+    }
+
+    fn place_text_in_composer_and_focus(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_editor.update(cx, |composer, cx| {
+            composer.set_text(text, window, cx);
+            composer.move_to_end(&MoveToEnd, window, cx);
+            window.focus(&composer.focus_handle(cx), cx);
+        });
+    }
+
     fn insert_active_file_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(reference) = self.active_editor_reference(cx) else {
             self.status_notice = Some(StatusNotice {
@@ -919,7 +1147,7 @@ impl OrcaPanel {
         let workspace_ref = workspace.read(cx);
         let editor = workspace_ref
             .active_item(cx)
-            .and_then(|item| item.downcast::<Editor>())?;
+            .and_then(|item| item.act_as::<Editor>(cx))?;
         let editor_ref = editor.read(cx);
         let buffer = editor_ref.buffer().read(cx).as_singleton()?;
         let file = buffer.read(cx).file()?;
@@ -944,7 +1172,11 @@ impl OrcaPanel {
             let start = selection.start.to_point(&snapshot);
             let end = selection.end.to_point(&snapshot);
             let start_line = start.row + 1;
-            let end_line = end.row + 1;
+            let end_line = if end.column == 0 && end.row > start.row {
+                end.row
+            } else {
+                end.row + 1
+            };
             if start_line == end_line {
                 Some(format!("{display_path}:L{start_line}"))
             } else {
@@ -1982,6 +2214,20 @@ impl OrcaPanel {
                                 .items_center()
                                 .gap_1()
                                 .child(
+                                    Button::new("orca-quote-selection", "Quote Selection")
+                                        .start_icon(
+                                            Icon::new(IconName::Quote).size(IconSize::XSmall),
+                                        )
+                                        .size(ButtonSize::Compact)
+                                        .style(ButtonStyle::Subtle)
+                                        .tooltip(Tooltip::text(
+                                            "Insert selected text (or current excerpt) from active editor",
+                                        ))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.insert_active_selection(window, cx);
+                                        })),
+                                )
+                                .child(
                                     Button::new("orca-attach-active-file", "Attach File")
                                         .start_icon(Icon::new(IconName::Link).size(IconSize::XSmall))
                                         .size(ButtonSize::Compact)
@@ -2075,6 +2321,320 @@ fn truncate_preview(text: &str, max_chars: usize) -> String {
     } else {
         prefix
     }
+}
+
+fn resolve_buffer_path_label(
+    buffer: &Entity<language::Buffer>,
+    project: Option<&Entity<Project>>,
+    cx: &App,
+) -> Option<String> {
+    let file = buffer.read(cx).file()?;
+    let project_path = ProjectPath {
+        worktree_id: file.worktree_id(cx),
+        path: file.path().clone(),
+    };
+    Some(
+        project
+            .and_then(|project| project.read(cx).absolute_path(&project_path, cx))
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| file.path().as_unix_str().to_string()),
+    )
+}
+
+fn normalize_code_fence_language(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("plain text")
+        || trimmed.eq_ignore_ascii_case("plaintext")
+        || trimmed.eq_ignore_ascii_case("text")
+        || trimmed.contains(char::is_whitespace)
+    {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn markdown_code_fence(text: &str) -> String {
+    let mut max_backticks = 0usize;
+    let mut current = 0usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            current += 1;
+            max_backticks = max_backticks.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    "`".repeat(max_backticks.max(2) + 1)
+}
+
+fn truncate_excerpt_text(text: String, max_chars: usize) -> (String, bool, usize) {
+    let total_chars = text.chars().count();
+    if total_chars <= max_chars {
+        return (text, false, 0);
+    }
+    let truncated: String = text.chars().take(max_chars).collect();
+    (truncated, true, total_chars - max_chars)
+}
+
+fn apply_excerpt_budget(excerpts: Vec<EditorSelectionExcerpt>) -> Vec<EditorSelectionExcerpt> {
+    let mut remaining = MAX_EXCERPT_CHARS;
+    let mut bounded = Vec::with_capacity(excerpts.len());
+    for mut excerpt in excerpts {
+        if remaining == 0 {
+            break;
+        }
+        let (text, is_truncated, omitted_chars) = truncate_excerpt_text(excerpt.text, remaining);
+        let used_chars = text.chars().count();
+        remaining = remaining.saturating_sub(used_chars);
+        excerpt.text = text;
+        excerpt.is_truncated |= is_truncated;
+        excerpt.omitted_chars += omitted_chars;
+        bounded.push(excerpt);
+    }
+    bounded
+}
+
+pub fn extract_excerpts_from_editor(
+    editor: &Entity<Editor>,
+    project: Option<&Entity<Project>>,
+    cx: &mut App,
+) -> Vec<EditorSelectionExcerpt> {
+    let project_ref = project.cloned();
+    let excerpts = editor.update(cx, |editor, cx| {
+        let selections = editor.selections.all_adjusted(&editor.display_snapshot(cx));
+        let multi_buffer = editor.buffer().read(cx);
+        let multi_buffer_snapshot = multi_buffer.snapshot(cx);
+
+        let has_non_empty = selections.iter().any(|selection| !selection.is_empty());
+        let mut results = Vec::new();
+
+        if has_non_empty {
+            for selection in selections {
+                if selection.is_empty() {
+                    continue;
+                }
+                let mb_start = multi_buffer_snapshot.anchor_after(selection.start);
+                let mb_end = multi_buffer_snapshot.anchor_before(selection.end);
+                let start_pos = multi_buffer.text_anchor_for_position(mb_start, cx);
+                let end_pos = multi_buffer.text_anchor_for_position(mb_end, cx);
+
+                if let (Some((start_buffer, start_anchor)), Some((end_buffer, end_anchor))) =
+                    (start_pos, end_pos)
+                {
+                    if start_buffer == end_buffer {
+                        let buffer_snapshot = start_buffer.read(cx).snapshot();
+                        let start_offset = start_anchor.to_offset(&buffer_snapshot);
+                        let end_offset = end_anchor.to_offset(&buffer_snapshot);
+                        if start_offset >= end_offset {
+                            continue;
+                        }
+                        let start_point = start_anchor.to_point(&buffer_snapshot);
+                        let end_point = end_anchor.to_point(&buffer_snapshot);
+                        let start_line = start_point.row + 1;
+                        let end_line = if end_point.column == 0 && end_point.row > start_point.row {
+                            end_point.row
+                        } else {
+                            end_point.row + 1
+                        };
+                        let text: String = buffer_snapshot
+                            .text_for_range(start_offset..end_offset)
+                            .collect();
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let path_label =
+                            resolve_buffer_path_label(&start_buffer, project_ref.as_ref(), cx);
+                        let language = buffer_snapshot.language().and_then(|lang| {
+                            normalize_code_fence_language(&lang.code_fence_block_name())
+                        });
+                        results.push(EditorSelectionExcerpt {
+                            path_label,
+                            start_line,
+                            end_line,
+                            language,
+                            text,
+                            is_truncated: false,
+                            omitted_chars: 0,
+                        });
+                        continue;
+                    }
+                }
+
+                // Cross-excerpt multibuffer selection fallback
+                let text: String = multi_buffer_snapshot
+                    .text_for_range(selection.start..selection.end)
+                    .collect();
+                if text.is_empty() {
+                    continue;
+                }
+                let start_line = selection.start.row + 1;
+                let end_line =
+                    if selection.end.column == 0 && selection.end.row > selection.start.row {
+                        selection.end.row
+                    } else {
+                        selection.end.row + 1
+                    };
+                results.push(EditorSelectionExcerpt {
+                    path_label: None,
+                    start_line,
+                    end_line,
+                    language: None,
+                    text,
+                    is_truncated: false,
+                    omitted_chars: 0,
+                });
+            }
+            return results;
+        }
+
+        // Cursor-only fallback: extract current non-blank line(s), or a bounded file excerpt
+        // around the cursor if the cursor is on a blank line.
+        let mut seen_cursor_rows: HashSet<(EntityId, u32)> = HashSet::default();
+        let mut fallback_target: Option<(Entity<language::Buffer>, u32)> = None;
+
+        for selection in selections {
+            let Some((buffer, anchor)) = multi_buffer.text_anchor_for_position(selection.start, cx)
+            else {
+                continue;
+            };
+            let buffer_snapshot = buffer.read(cx).snapshot();
+            let row = anchor.to_point(&buffer_snapshot).row;
+            if fallback_target.is_none() {
+                fallback_target = Some((buffer.clone(), row));
+            }
+            if !seen_cursor_rows.insert((buffer.entity_id(), row)) {
+                continue;
+            }
+            let line_start = TextPoint::new(row, 0);
+            let line_end = TextPoint::new(row, buffer_snapshot.line_len(row));
+            let line_text: String = buffer_snapshot
+                .text_for_range(line_start..line_end)
+                .collect();
+            if line_text.trim().is_empty() {
+                continue;
+            }
+            let path_label = resolve_buffer_path_label(&buffer, project_ref.as_ref(), cx);
+            let language = buffer_snapshot
+                .language()
+                .and_then(|lang| normalize_code_fence_language(&lang.code_fence_block_name()));
+            results.push(EditorSelectionExcerpt {
+                path_label,
+                start_line: row + 1,
+                end_line: row + 1,
+                language,
+                text: line_text,
+                is_truncated: false,
+                omitted_chars: 0,
+            });
+        }
+
+        if results.is_empty()
+            && let Some((buffer, cursor_row)) = fallback_target
+        {
+            let buffer_snapshot = buffer.read(cx).snapshot();
+            let max_point = buffer_snapshot.max_point();
+            let last_row = max_point.row;
+            let total_lines = last_row + 1;
+            let (start_row, end_row) = if total_lines <= MAX_FALLBACK_FILE_LINES {
+                (0, last_row)
+            } else {
+                (
+                    cursor_row.saturating_sub(FALLBACK_CONTEXT_RADIUS_LINES),
+                    (cursor_row + FALLBACK_CONTEXT_RADIUS_LINES).min(last_row),
+                )
+            };
+            let start_point = TextPoint::new(start_row, 0);
+            let end_point = TextPoint::new(end_row, buffer_snapshot.line_len(end_row));
+            let text: String = buffer_snapshot
+                .text_for_range(start_point..end_point)
+                .collect();
+            if !text.trim().is_empty() {
+                let path_label = resolve_buffer_path_label(&buffer, project_ref.as_ref(), cx);
+                let language = buffer_snapshot
+                    .language()
+                    .and_then(|lang| normalize_code_fence_language(&lang.code_fence_block_name()));
+                results.push(EditorSelectionExcerpt {
+                    path_label,
+                    start_line: start_row + 1,
+                    end_line: end_row + 1,
+                    language,
+                    text,
+                    is_truncated: false,
+                    omitted_chars: 0,
+                });
+            }
+        }
+
+        results
+    });
+
+    apply_excerpt_budget(excerpts)
+}
+
+fn excerpt_location_label(excerpt: &EditorSelectionExcerpt) -> String {
+    let line_range = if excerpt.start_line == excerpt.end_line {
+        format!("L{}", excerpt.start_line)
+    } else {
+        format!("L{}-L{}", excerpt.start_line, excerpt.end_line)
+    };
+    match &excerpt.path_label {
+        Some(path) if !path.is_empty() => format!("{path}:{line_range}"),
+        _ => line_range,
+    }
+}
+
+fn summarize_excerpts(excerpts: &[EditorSelectionExcerpt]) -> String {
+    match excerpts {
+        [] => "excerpt".to_string(),
+        [only] => format!("`{}`", excerpt_location_label(only)),
+        many => format!("{} excerpts", many.len()),
+    }
+}
+
+pub fn format_excerpts_for_chat(excerpts: &[EditorSelectionExcerpt]) -> String {
+    let mut blocks = Vec::with_capacity(excerpts.len());
+    for excerpt in excerpts {
+        let header = excerpt_location_label(excerpt);
+        let body = excerpt
+            .text
+            .strip_suffix("\r\n")
+            .or_else(|| excerpt.text.strip_suffix('\n'))
+            .unwrap_or(&excerpt.text);
+        let fence = markdown_code_fence(body);
+        let language = excerpt.language.as_deref().unwrap_or("");
+        let mut block = format!("`{header}`\n{fence}{language}\n{body}");
+        if excerpt.is_truncated && excerpt.omitted_chars > 0 {
+            block.push_str(&format!(
+                "\n... (truncated, {} more characters)",
+                excerpt.omitted_chars
+            ));
+        }
+        block.push_str(&format!("\n{fence}"));
+        blocks.push(block);
+    }
+    blocks.join("\n\n")
+}
+
+pub fn compose_message_with_excerpt(
+    prompt: Option<&str>,
+    existing_composer: &str,
+    formatted_excerpt: &str,
+) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if let Some(prompt) = prompt.map(str::trim).filter(|text| !text.is_empty()) {
+        parts.push(prompt);
+    }
+    let trimmed_composer = existing_composer.trim();
+    if !trimmed_composer.is_empty() {
+        parts.push(trimmed_composer);
+    }
+    let trimmed_excerpt = formatted_excerpt.trim();
+    if !trimmed_excerpt.is_empty() {
+        parts.push(trimmed_excerpt);
+    }
+    parts.join("\n\n")
 }
 
 fn format_tool_group_summary(tools: &[client::ToolCallSummary]) -> String {
@@ -2756,5 +3316,349 @@ mod tests {
             format_tool_group_summary(&tools),
             "3 tool calls: read_file ×2, run_command"
         );
+    }
+
+    #[test]
+    fn formats_excerpts_with_safe_markdown_fences_and_truncation() {
+        let normal = EditorSelectionExcerpt {
+            path_label: Some("/repo/src/lib.rs".to_string()),
+            start_line: 10,
+            end_line: 12,
+            language: Some("rust".to_string()),
+            text: "fn answer() -> usize {\n    42\n}\n".to_string(),
+            is_truncated: false,
+            omitted_chars: 0,
+        };
+        assert_eq!(
+            format_excerpts_for_chat(&[normal]),
+            "`/repo/src/lib.rs:L10-L12`\n```rust\nfn answer() -> usize {\n    42\n}\n```"
+        );
+
+        let nested_markdown = EditorSelectionExcerpt {
+            path_label: None,
+            start_line: 4,
+            end_line: 4,
+            language: Some("markdown".to_string()),
+            text: "Use ```rust\nfn f() {}\n``` here".to_string(),
+            is_truncated: true,
+            omitted_chars: 15,
+        };
+        assert_eq!(
+            format_excerpts_for_chat(&[nested_markdown]),
+            "`L4`\n````markdown\nUse ```rust\nfn f() {}\n``` here\n... (truncated, 15 more characters)\n````"
+        );
+    }
+
+    #[test]
+    fn composes_prompt_existing_draft_and_excerpt_cleanly() {
+        let excerpt = "`src/main.rs:L1`\n```rust\nfn main() {}\n```";
+        assert_eq!(compose_message_with_excerpt(None, "", excerpt), excerpt);
+        assert_eq!(
+            compose_message_with_excerpt(Some("Review this:"), "", excerpt),
+            format!("Review this:\n\n{excerpt}")
+        );
+        assert_eq!(
+            compose_message_with_excerpt(None, "Check performance", excerpt),
+            format!("Check performance\n\n{excerpt}")
+        );
+        assert_eq!(
+            compose_message_with_excerpt(Some("Explain:"), "Focus on lifetimes", excerpt),
+            format!("Explain:\n\nFocus on lifetimes\n\n{excerpt}")
+        );
+    }
+
+    #[gpui::test]
+    async fn panel_inserts_selected_text_and_falls_back_to_current_line_or_file_excerpt(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let (transport, _shared_state) = MockOrcaTransport::new(MockState {
+            sessions: vec![OrcaAgentSession {
+                orca_session_id: "chat-1".to_string(),
+                kind: OrcaAgentKind::Chat,
+                agent: "antigravity".to_string(),
+                state: OrcaAgentState::Done,
+                worktree_id: None,
+                workspace: Some("szed".to_string()),
+                repo: Some("zed".to_string()),
+                host_id: Some("local".to_string()),
+                pane_key: None,
+                title: Some("Analysis".to_string()),
+                last_assistant_message: None,
+                updated_at_ms: Some(5000),
+            }],
+            transcripts: HashMap::default(),
+            sent_messages: Vec::new(),
+            fail_next_send: None,
+            installed_agents: Vec::new(),
+            launched_chats: Vec::new(),
+        });
+
+        let (panel, cx) = cx.add_window_view(|window, cx| {
+            OrcaPanel::new_with_transport(
+                WeakEntity::new_invalid(),
+                Arc::new(transport),
+                window,
+                cx,
+            )
+        });
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.refresh_all(window, cx);
+        });
+        cx.run_until_parked();
+
+        let source_editor = cx.update(|window, cx| {
+            cx.new(|cx| {
+                let mut editor = Editor::multi_line(window, cx);
+                editor.set_text(
+                    "fn alpha() {}\n\nfn beta() {\n    let x = 1;\n}\n",
+                    window,
+                    cx,
+                );
+                editor
+            })
+        });
+
+        // 1. Explicit multi-line selection inserted into composer after an existing note.
+        cx.update(|window, cx| {
+            source_editor.update(cx, |editor, cx| {
+                editor.change_selections(
+                    editor::SelectionEffects::no_scroll(),
+                    window,
+                    cx,
+                    |selections| {
+                        selections.select_ranges([TextPoint::new(2, 0)..TextPoint::new(5, 0)]);
+                    },
+                );
+            });
+        });
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.composer_editor.update(cx, |composer, cx| {
+                composer.set_text("Please review this helper:", window, cx);
+            });
+            panel.add_selection_from_editor(&source_editor, window, cx);
+        });
+
+        panel.read_with(cx, |panel, cx| {
+            let text = panel.composer_editor.read(cx).text(cx);
+            assert!(text.starts_with("Please review this helper:\n\n`L3-L5`\n```\n"));
+            assert!(text.contains("fn beta() {\n    let x = 1;\n}"));
+            assert!(
+                panel
+                    .status_notice
+                    .as_ref()
+                    .is_some_and(|notice| !notice.is_error && notice.message.contains("L3-L5"))
+            );
+        });
+
+        // 2. Cursor-only on a non-blank line extracts that single line.
+        cx.update(|window, cx| {
+            source_editor.update(cx, |editor, cx| {
+                editor.change_selections(
+                    editor::SelectionEffects::no_scroll(),
+                    window,
+                    cx,
+                    |selections| {
+                        selections.select_ranges([TextPoint::new(0, 3)..TextPoint::new(0, 3)]);
+                    },
+                );
+            });
+        });
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.composer_editor.update(cx, |composer, cx| {
+                composer.clear(window, cx);
+            });
+            panel.add_selection_from_editor(&source_editor, window, cx);
+        });
+
+        panel.read_with(cx, |panel, cx| {
+            let text = panel.composer_editor.read(cx).text(cx);
+            assert_eq!(text, "`L1`\n```\nfn alpha() {}\n```\n\n");
+        });
+
+        // 3. Cursor-only on a blank line falls back to the file excerpt.
+        cx.update(|window, cx| {
+            source_editor.update(cx, |editor, cx| {
+                editor.change_selections(
+                    editor::SelectionEffects::no_scroll(),
+                    window,
+                    cx,
+                    |selections| {
+                        selections.select_ranges([TextPoint::new(1, 0)..TextPoint::new(1, 0)]);
+                    },
+                );
+            });
+        });
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.composer_editor.update(cx, |composer, cx| {
+                composer.clear(window, cx);
+            });
+            panel.add_selection_from_editor(&source_editor, window, cx);
+        });
+
+        panel.read_with(cx, |panel, cx| {
+            let text = panel.composer_editor.read(cx).text(cx);
+            assert!(text.contains("fn alpha() {}"));
+            assert!(text.contains("fn beta() {"));
+        });
+    }
+
+    #[gpui::test]
+    async fn panel_sends_selected_text_directly_with_optional_prompt_and_guards_unselected_or_terminal(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let mut transcripts = HashMap::default();
+        transcripts.insert(
+            "chat-1".to_string(),
+            OrcaTranscript {
+                orca_session_id: "chat-1".to_string(),
+                kind: OrcaAgentKind::Chat,
+                agent: "antigravity".to_string(),
+                source: Some("chat".to_string()),
+                state: Some(OrcaAgentState::Done),
+                limited: false,
+                entries: Vec::new(),
+            },
+        );
+
+        let (transport, shared_state) = MockOrcaTransport::new(MockState {
+            sessions: vec![
+                OrcaAgentSession {
+                    orca_session_id: "chat-1".to_string(),
+                    kind: OrcaAgentKind::Chat,
+                    agent: "antigravity".to_string(),
+                    state: OrcaAgentState::Done,
+                    worktree_id: None,
+                    workspace: Some("szed".to_string()),
+                    repo: Some("zed".to_string()),
+                    host_id: Some("local".to_string()),
+                    pane_key: None,
+                    title: Some("Active Chat".to_string()),
+                    last_assistant_message: None,
+                    updated_at_ms: Some(5000),
+                },
+                OrcaAgentSession {
+                    orca_session_id: "term-1".to_string(),
+                    kind: OrcaAgentKind::Terminal,
+                    agent: "codex".to_string(),
+                    state: OrcaAgentState::Working,
+                    worktree_id: None,
+                    workspace: Some("szed".to_string()),
+                    repo: Some("zed".to_string()),
+                    host_id: Some("local".to_string()),
+                    pane_key: None,
+                    title: Some("Read-only Terminal".to_string()),
+                    last_assistant_message: None,
+                    updated_at_ms: Some(4000),
+                },
+            ],
+            transcripts,
+            sent_messages: Vec::new(),
+            fail_next_send: None,
+            installed_agents: Vec::new(),
+            launched_chats: Vec::new(),
+        });
+
+        let (panel, cx) = cx.add_window_view(|window, cx| {
+            OrcaPanel::new_with_transport(
+                WeakEntity::new_invalid(),
+                Arc::new(transport),
+                window,
+                cx,
+            )
+        });
+
+        let source_editor = cx.update(|window, cx| {
+            cx.new(|cx| {
+                let mut editor = Editor::multi_line(window, cx);
+                editor.set_text("let threshold = 0.75;\nlet steps = 100;\n", window, cx);
+                editor.change_selections(
+                    editor::SelectionEffects::no_scroll(),
+                    window,
+                    cx,
+                    |selections| {
+                        selections.select_ranges([TextPoint::new(0, 0)..TextPoint::new(0, 21)]);
+                    },
+                );
+                editor
+            })
+        });
+
+        // 1. Before any chat is selected, sending preserves the excerpt in composer without sending.
+        panel.update_in(cx, |panel, window, cx| {
+            panel.send_selection_from_editor(
+                &source_editor,
+                Some("Explain this constant:"),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        assert!(shared_state.lock().sent_messages.is_empty());
+        panel.read_with(cx, |panel, cx| {
+            let draft = panel.composer_editor.read(cx).text(cx);
+            assert!(draft.contains("Explain this constant:"));
+            assert!(draft.contains("let threshold = 0.75;"));
+            assert!(panel.status_notice.as_ref().is_some_and(|n| n.is_error));
+        });
+
+        // 2. Once a chat session is selected, sending dispatches combined prompt + draft + excerpt directly.
+        panel.update_in(cx, |panel, window, cx| {
+            panel.composer_editor.update(cx, |composer, cx| {
+                composer.set_text("Is 0.75 empirically justified?", window, cx);
+            });
+            panel.refresh_all(window, cx);
+        });
+        cx.run_until_parked();
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.send_selection_from_editor(&source_editor, Some("Quick check:"), window, cx);
+        });
+        cx.run_until_parked();
+
+        let sent = shared_state.lock().sent_messages.clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "chat-1");
+        assert_eq!(
+            sent[0].1,
+            "Quick check:\n\nIs 0.75 empirically justified?\n\n`L1`\n```\nlet threshold = 0.75;\n```"
+        );
+        assert!(!sent[0].2);
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.composer_editor.read(cx).text(cx), "");
+        });
+
+        // 3. Selecting a read-only terminal session guards direct send and keeps excerpt in composer.
+        panel.update_in(cx, |panel, window, cx| {
+            panel.session_filter = SessionFilter::All;
+            panel.select_session("term-1".to_string(), window, cx);
+            panel.send_selection_from_editor(&source_editor, None, window, cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(shared_state.lock().sent_messages.len(), 1);
+        panel.read_with(cx, |panel, cx| {
+            assert!(
+                panel
+                    .composer_editor
+                    .read(cx)
+                    .text(cx)
+                    .contains("let threshold = 0.75;")
+            );
+            assert!(
+                panel
+                    .status_notice
+                    .as_ref()
+                    .is_some_and(|n| n.is_error && n.message.contains("read-only"))
+            );
+        });
     }
 }

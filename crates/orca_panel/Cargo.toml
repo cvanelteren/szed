@@ -26,10 +26,12 @@ project.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 smol.workspace = true
+text.workspace = true
 theme.workspace = true
 ui.workspace = true
 util.workspace = true
 workspace.workspace = true
+zed_actions.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

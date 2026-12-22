@@ -141,6 +141,8 @@
       "ctrl-f": "buffer_search::Deploy",
       "ctrl-h": "buffer_search::DeployReplace",
       "ctrl->": "agent::AddSelectionToThread",
+      "ctrl-alt->": "orca_panel::AddSelectionToChat",
+      "ctrl-alt-shift-enter": "orca_panel::SendSelectionToChat",
       "ctrl-alt-e": "editor::SelectEnclosingSymbol",
       "ctrl-shift-backspace": "editor::GoToPreviousChange",
       "ctrl-shift-alt-backspace": "editor::GoToNextChange",

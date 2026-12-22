@@ -137,6 +137,8 @@
       "ctrl-f": "buffer_search::Deploy",
       "ctrl-h": "buffer_search::DeployReplace",
       "ctrl-shift-.": "agent::AddSelectionToThread",
+      "ctrl-alt-shift-.": "orca_panel::AddSelectionToChat",
+      "ctrl-alt-shift-enter": "orca_panel::SendSelectionToChat",
       "shift-alt-e": "editor::SelectEnclosingSymbol",
       "ctrl-shift-backspace": "editor::GoToPreviousChange",
       "ctrl-shift-alt-backspace": "editor::GoToNextChange",
@@ -1736,6 +1738,14 @@
       "ctrl-shift-home": ["tabular_data::ExtendSelection", { "direction": "up", "unit": "edge" }],
       "ctrl-shift-end": ["tabular_data::ExtendSelection", { "direction": "down", "unit": "edge" }],
       "escape": "tabular_data::ClearSelection",
+    },
+  },
+  {
+    "context": "OrcaPanelComposer",
+    "bindings": {
+      "enter": "orca_panel::SendMessage",
+      "shift-enter": "editor::Newline",
+      "ctrl-enter": "orca_panel::SendMessageNow",
     },
   },
 ]
