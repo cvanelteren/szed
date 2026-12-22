@@ -23,7 +23,11 @@ use workspace::item::{ItemEvent, SaveOptions, TabContentParams};
 use workspace::searchable::SearchableItemHandle;
 use workspace::{Item, ItemHandle, Pane, ProjectItem, ToolbarItemLocation};
 
-use super::{Cell, CellEvent, CellPosition, MarkdownCellEvent, RenderableCell};
+use super::{
+    Cell, CellEvent, CellPosition, MarkdownCellEvent, RefreshVariables, RenderableCell,
+    ToggleVariableExplorer, VariableDetailResponse, VariableExplorer, VariableExplorerEvent,
+    VariableListPayload, inspector_for_language, parse_inspection_response,
+};
 
 use nbformat::v4::CellId;
 use nbformat::v4::Metadata as NotebookMetadata;
@@ -39,7 +43,7 @@ use crate::kernels::{
 use crate::notebook::MovementDirection;
 use crate::repl_store::ReplStore;
 
-use jupyter_protocol::{ExecuteRequest, JupyterMessage, JupyterMessageContent};
+use jupyter_protocol::{ExecuteRequest, ExecutionState, JupyterMessage, JupyterMessageContent};
 use picker::Picker;
 use ui::PopoverMenuHandle;
 use zed_actions::editor::{MoveDown, MoveUp};
@@ -110,6 +114,20 @@ pub struct NotebookEditor {
     kernel_specification: Option<KernelSpecification>,
     execution_requests: HashMap<String, CellId>,
     kernel_picker_handle: PopoverMenuHandle<Picker<KernelPickerDelegate>>,
+    variable_explorer: Entity<VariableExplorer>,
+    variable_inspection_requests: HashMap<String, PendingVariableInspection>,
+    active_variable_list_request: Option<String>,
+    variable_refresh_queued: bool,
+}
+
+enum PendingVariableInspection {
+    List {
+        stream_output: String,
+    },
+    Detail {
+        variable_name: String,
+        stream_output: String,
+    },
 }
 
 enum SaveDestination {
@@ -220,6 +238,27 @@ impl NotebookEditor {
         let this = cx.entity();
         let cell_list = ListState::new(cell_count, gpui::ListAlignment::Top, px(1000.));
 
+        let variable_explorer = cx.new(|cx| VariableExplorer::new(window, cx));
+        cx.subscribe(
+            &variable_explorer,
+            |this, _explorer, event, cx| match event {
+                VariableExplorerEvent::RefreshRequested => {
+                    this.refresh_variables(cx);
+                }
+                VariableExplorerEvent::InspectVariableRequested(variable_name) => {
+                    this.inspect_variable(variable_name.clone(), cx);
+                }
+                VariableExplorerEvent::CloseRequested => {
+                    this.set_variable_explorer_open(false, cx);
+                }
+            },
+        )
+        .detach();
+        cx.observe(&variable_explorer, |_this, _explorer, cx| {
+            cx.notify();
+        })
+        .detach();
+
         let mut editor = Self {
             project,
             languages: languages.clone(),
@@ -241,10 +280,15 @@ impl NotebookEditor {
             kernel_specification: None,
             execution_requests: HashMap::default(),
             kernel_picker_handle: PopoverMenuHandle::default(),
+            variable_explorer,
+            variable_inspection_requests: HashMap::default(),
+            active_variable_list_request: None,
+            variable_refresh_queued: false,
         };
         editor.launch_kernel(window, cx);
         editor.refresh_language(cx);
         editor.refresh_kernelspecs(cx);
+        editor.sync_variable_explorer_kernel_state(cx);
 
         cx.subscribe(&notebook_item, |this, _item, _event, cx| {
             this.refresh_language(cx);
@@ -527,6 +571,7 @@ impl NotebookEditor {
                     Ok(kernel) => {
                         this.update(cx, |editor, cx| {
                             editor.kernel = Kernel::RunningKernel(kernel);
+                            editor.sync_variable_explorer_kernel_state(cx);
                             cx.notify();
                         })
                         .ok();
@@ -535,6 +580,7 @@ impl NotebookEditor {
                         log::error!("Kernel failed to start: {:?}", err);
                         this.update(cx, |editor, cx| {
                             editor.kernel = Kernel::ErroredLaunch(err.to_string());
+                            editor.sync_variable_explorer_kernel_state(cx);
                             cx.notify();
                         })
                         .ok();
@@ -544,6 +590,7 @@ impl NotebookEditor {
             .shared();
 
         self.kernel = Kernel::StartingKernel(pending_kernel);
+        self.sync_variable_explorer_kernel_state(cx);
         cx.notify();
     }
 
@@ -563,6 +610,7 @@ impl NotebookEditor {
         }
 
         self.execution_requests.clear();
+        self.reset_variable_explorer(cx);
 
         self.launch_kernel_with_spec(spec, window, cx);
     }
@@ -573,10 +621,185 @@ impl NotebookEditor {
                 kernel.force_shutdown(window, cx).detach();
             }
 
+            self.execution_requests.clear();
+            self.reset_variable_explorer(cx);
             self.kernel = Kernel::Restarting;
+            self.sync_variable_explorer_kernel_state(cx);
             cx.notify();
 
             self.launch_kernel_with_spec(spec, window, cx);
+        }
+    }
+
+    fn active_kernel_language(&self, cx: &App) -> Option<String> {
+        if let Kernel::RunningKernel(kernel) = &self.kernel
+            && let Some(info) = kernel.kernel_info()
+            && !info.language_info.name.is_empty()
+        {
+            return Some(info.language_info.name.clone());
+        }
+
+        if let Some(spec) = &self.kernel_specification {
+            let language = spec.language().to_string();
+            if !language.is_empty() {
+                return Some(language);
+            }
+        }
+
+        self.notebook_item.read(cx).language_name()
+    }
+
+    fn sync_variable_explorer_kernel_state(&self, cx: &mut Context<Self>) {
+        let status = self.kernel.status();
+        let language = self.active_kernel_language(cx);
+        self.variable_explorer.update(cx, |explorer, cx| {
+            explorer.set_kernel_state(status, language, cx);
+        });
+    }
+
+    fn reset_variable_explorer(&mut self, cx: &mut Context<Self>) {
+        self.variable_inspection_requests.clear();
+        self.active_variable_list_request = None;
+        self.variable_refresh_queued = false;
+        self.variable_explorer.update(cx, |explorer, cx| {
+            explorer.reset(cx);
+        });
+    }
+
+    fn toggle_variable_explorer(
+        &mut self,
+        _: &ToggleVariableExplorer,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_now_open = self
+            .variable_explorer
+            .update(cx, |explorer, cx| explorer.toggle(cx));
+        if is_now_open && !self.variable_explorer.read(cx).has_fetched() {
+            self.refresh_variables(cx);
+        }
+        cx.notify();
+    }
+
+    fn set_variable_explorer_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.variable_explorer
+            .update(cx, |explorer, cx| explorer.set_open(open, cx));
+        if open && !self.variable_explorer.read(cx).has_fetched() {
+            self.refresh_variables(cx);
+        }
+        cx.notify();
+    }
+
+    fn handle_refresh_variables(
+        &mut self,
+        _: &RefreshVariables,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_variables(cx);
+    }
+
+    fn refresh_variables(&mut self, cx: &mut Context<Self>) {
+        self.sync_variable_explorer_kernel_state(cx);
+
+        if self.active_variable_list_request.is_some() {
+            self.variable_refresh_queued = true;
+            return;
+        }
+
+        let language = self
+            .active_kernel_language(cx)
+            .unwrap_or_else(|| "python".to_string());
+        let Some(adapter) = inspector_for_language(&language) else {
+            self.variable_explorer.update(cx, |explorer, cx| {
+                explorer.set_unsupported_language(language, cx);
+            });
+            return;
+        };
+
+        let request = adapter.list_variables_request();
+        let message: JupyterMessage = request.into();
+        let msg_id = message.header.msg_id.clone();
+
+        let send_result = match &mut self.kernel {
+            Kernel::RunningKernel(kernel) => kernel
+                .request_tx()
+                .try_send(message)
+                .map_err(|err| format!("Failed to send variable inspection request: {err}")),
+            _ => return,
+        };
+
+        match send_result {
+            Ok(()) => {
+                self.variable_inspection_requests.insert(
+                    msg_id.clone(),
+                    PendingVariableInspection::List {
+                        stream_output: String::new(),
+                    },
+                );
+                self.active_variable_list_request = Some(msg_id);
+                self.variable_explorer.update(cx, |explorer, cx| {
+                    explorer.set_loading(true, cx);
+                });
+            }
+            Err(error) => {
+                log::warn!("notebook variable explorer: {error}");
+                self.variable_explorer.update(cx, |explorer, cx| {
+                    explorer.set_error(error, cx);
+                });
+            }
+        }
+    }
+
+    fn inspect_variable(&mut self, variable_name: String, cx: &mut Context<Self>) {
+        let language = self
+            .active_kernel_language(cx)
+            .unwrap_or_else(|| "python".to_string());
+        let Some(adapter) = inspector_for_language(&language) else {
+            self.variable_explorer.update(cx, |explorer, cx| {
+                explorer.set_detail_error(
+                    &variable_name,
+                    format!("Detailed inspection is not supported for {language} kernels."),
+                    cx,
+                );
+            });
+            return;
+        };
+
+        let Some(request) = adapter.inspect_variable_request(&variable_name) else {
+            return;
+        };
+
+        let message: JupyterMessage = request.into();
+        let msg_id = message.header.msg_id.clone();
+
+        let send_result = match &mut self.kernel {
+            Kernel::RunningKernel(kernel) => kernel
+                .request_tx()
+                .try_send(message)
+                .map_err(|err| format!("Failed to inspect variable `{variable_name}`: {err}")),
+            _ => Err("Kernel is not running.".to_string()),
+        };
+
+        match send_result {
+            Ok(()) => {
+                self.variable_inspection_requests.insert(
+                    msg_id,
+                    PendingVariableInspection::Detail {
+                        variable_name: variable_name.clone(),
+                        stream_output: String::new(),
+                    },
+                );
+                self.variable_explorer.update(cx, |explorer, cx| {
+                    explorer.set_detail_loading(&variable_name, cx);
+                });
+            }
+            Err(error) => {
+                log::warn!("notebook variable explorer: {error}");
+                self.variable_explorer.update(cx, |explorer, cx| {
+                    explorer.set_detail_error(&variable_name, error, cx);
+                });
+            }
         }
     }
 
@@ -1733,6 +1956,16 @@ impl NotebookEditor {
                 .trigger_tooltip(Tooltip::text("Change selected cell type (y: Code, m: Markdown)"))
         });
 
+        let (is_variable_explorer_open, variable_count) = {
+            let explorer = self.variable_explorer.read(cx);
+            (explorer.is_open(), explorer.variable_count())
+        };
+        let variables_button_label = if variable_count > 0 {
+            format!("Variables ({variable_count})")
+        } else {
+            "Variables".to_string()
+        };
+
         h_flex()
             .w_full()
             .px_3()
@@ -1775,6 +2008,33 @@ impl NotebookEditor {
             .child(
                 h_flex()
                     .gap_1()
+                    .items_center()
+                    .child(
+                        Button::new("toggle-variable-explorer", variables_button_label)
+                            .label_size(LabelSize::Small)
+                            .style(if is_variable_explorer_open {
+                                ButtonStyle::Tinted(ui::TintColor::Accent)
+                            } else {
+                                ButtonStyle::Subtle
+                            })
+                            .start_icon(Icon::new(IconName::Table).size(IconSize::Small).color(
+                                if is_variable_explorer_open {
+                                    Color::Accent
+                                } else {
+                                    Color::Muted
+                                },
+                            ))
+                            .tooltip(|_window, cx| {
+                                Tooltip::for_action(
+                                    "Toggle Variable Explorer",
+                                    &ToggleVariableExplorer,
+                                    cx,
+                                )
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_variable_explorer(&ToggleVariableExplorer, window, cx);
+                            })),
+                    )
                     .child(
                         IconButton::new("restart-kernel", IconName::RotateCw)
                             .icon_size(IconSize::Small)
@@ -2072,11 +2332,17 @@ impl Render for NotebookEditor {
             .on_action(
                 cx.listener(|this, action, window, cx| this.interrupt_kernel(action, window, cx)),
             )
+            .on_action(cx.listener(|this, action, window, cx| {
+                this.toggle_variable_explorer(action, window, cx)
+            }))
+            .on_action(cx.listener(|this, action, window, cx| {
+                this.handle_refresh_variables(action, window, cx)
+            }))
             .child(
                 h_flex()
                     .flex_1()
+                    .min_h_0()
                     .w_full()
-                    .h_full()
                     .gap_2()
                     .child(
                         div()
@@ -2090,6 +2356,7 @@ impl Render for NotebookEditor {
                     )
                     .child(self.render_notebook_controls(window, cx)),
             )
+            .child(self.variable_explorer.clone())
             .child(self.render_kernel_status_bar(window, cx))
     }
 }
@@ -2462,9 +2729,123 @@ impl ProjectItem for NotebookEditor {
 
 impl KernelSession for NotebookEditor {
     fn route(&mut self, message: &JupyterMessage, window: &mut Window, cx: &mut Context<Self>) {
+        // Intercept silent variable explorer inspection requests before cell routing
+        // so they never pollute cell outputs or trigger recursive refreshes.
+        if let Some(parent_header) = &message.parent_header
+            && self
+                .variable_inspection_requests
+                .contains_key(&parent_header.msg_id)
+        {
+            match &message.content {
+                JupyterMessageContent::Status(status) => {
+                    if status.execution_state != ExecutionState::Busy {
+                        self.kernel.set_execution_state(&status.execution_state);
+                        self.sync_variable_explorer_kernel_state(cx);
+                        cx.notify();
+                    }
+                }
+                JupyterMessageContent::StreamContent(stream) => {
+                    if let Some(pending) = self
+                        .variable_inspection_requests
+                        .get_mut(&parent_header.msg_id)
+                    {
+                        match pending {
+                            PendingVariableInspection::List { stream_output }
+                            | PendingVariableInspection::Detail { stream_output, .. } => {
+                                stream_output.push_str(&stream.text);
+                            }
+                        }
+                    }
+                }
+                JupyterMessageContent::ExecuteReply(reply) => {
+                    if let Some(pending) = self
+                        .variable_inspection_requests
+                        .remove(&parent_header.msg_id)
+                    {
+                        match pending {
+                            PendingVariableInspection::List { stream_output } => {
+                                if self.active_variable_list_request.as_deref()
+                                    == Some(parent_header.msg_id.as_str())
+                                {
+                                    self.active_variable_list_request = None;
+                                }
+
+                                match parse_inspection_response::<VariableListPayload>(
+                                    reply,
+                                    &stream_output,
+                                ) {
+                                    Ok(payload) => {
+                                        self.variable_explorer.update(cx, |explorer, cx| {
+                                            explorer.set_variables(payload, cx);
+                                        });
+
+                                        let selected_to_refresh = {
+                                            let explorer = self.variable_explorer.read(cx);
+                                            if explorer.is_open() {
+                                                explorer
+                                                    .selected_variable_name()
+                                                    .map(|name| name.to_string())
+                                            } else {
+                                                None
+                                            }
+                                        };
+                                        if let Some(variable_name) = selected_to_refresh {
+                                            self.inspect_variable(variable_name, cx);
+                                        }
+                                    }
+                                    Err(error) => {
+                                        log::warn!(
+                                            "notebook variable explorer: failed to parse variable list: {error}"
+                                        );
+                                        self.variable_explorer.update(cx, |explorer, cx| {
+                                            explorer.set_error(error.to_string(), cx);
+                                        });
+                                    }
+                                }
+
+                                if self.variable_refresh_queued {
+                                    self.variable_refresh_queued = false;
+                                    self.refresh_variables(cx);
+                                }
+                            }
+                            PendingVariableInspection::Detail {
+                                variable_name,
+                                stream_output,
+                            } => match parse_inspection_response::<VariableDetailResponse>(
+                                reply,
+                                &stream_output,
+                            ) {
+                                Ok(response) => {
+                                    self.variable_explorer.update(cx, |explorer, cx| {
+                                        explorer.set_detail(&variable_name, response, cx);
+                                    });
+                                }
+                                Err(error) => {
+                                    log::warn!(
+                                        "notebook variable explorer: failed to parse variable detail for `{variable_name}`: {error}"
+                                    );
+                                    self.variable_explorer.update(cx, |explorer, cx| {
+                                        explorer.set_detail_error(
+                                            &variable_name,
+                                            error.to_string(),
+                                            cx,
+                                        );
+                                    });
+                                }
+                            },
+                        }
+                    }
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
+
         // Handle kernel status updates (these are broadcast to all)
         if let JupyterMessageContent::Status(status) = &message.content {
             self.kernel.set_execution_state(&status.execution_state);
+            self.sync_variable_explorer_kernel_state(cx);
             cx.notify();
         }
 
@@ -2479,6 +2860,7 @@ impl KernelSession for NotebookEditor {
                     cx.emit(());
                 });
             }
+            self.sync_variable_explorer_kernel_state(cx);
             cx.notify();
         }
 
@@ -2491,12 +2873,19 @@ impl KernelSession for NotebookEditor {
                     });
                     self.save_generation = self.save_generation.wrapping_add(1);
                 }
+
+                if matches!(&message.content, JupyterMessageContent::ExecuteReply(_))
+                    && self.variable_explorer.read(cx).auto_refresh()
+                {
+                    self.refresh_variables(cx);
+                }
             }
         }
     }
 
     fn kernel_errored(&mut self, error_message: String, cx: &mut Context<Self>) {
         self.kernel = Kernel::ErroredLaunch(error_message);
+        self.sync_variable_explorer_kernel_state(cx);
         cx.notify();
     }
 }
@@ -2859,5 +3248,317 @@ mod tests {
             );
             assert!(!buffer.is_dirty(), "saving should leave the buffer clean");
         });
+    }
+
+    #[derive(Debug)]
+    struct FakeRunningKernel {
+        request_tx: futures::channel::mpsc::Sender<JupyterMessage>,
+        stdin_tx: futures::channel::mpsc::Sender<JupyterMessage>,
+        working_directory: PathBuf,
+        execution_state: ExecutionState,
+        kernel_info: Option<jupyter_protocol::KernelInfoReply>,
+    }
+
+    impl crate::kernels::RunningKernel for FakeRunningKernel {
+        fn request_tx(&self) -> futures::channel::mpsc::Sender<JupyterMessage> {
+            self.request_tx.clone()
+        }
+
+        fn stdin_tx(&self) -> futures::channel::mpsc::Sender<JupyterMessage> {
+            self.stdin_tx.clone()
+        }
+
+        fn working_directory(&self) -> &PathBuf {
+            &self.working_directory
+        }
+
+        fn execution_state(&self) -> &ExecutionState {
+            &self.execution_state
+        }
+
+        fn set_execution_state(&mut self, state: ExecutionState) {
+            self.execution_state = state;
+        }
+
+        fn kernel_info(&self) -> Option<&jupyter_protocol::KernelInfoReply> {
+            self.kernel_info.as_ref()
+        }
+
+        fn set_kernel_info(&mut self, info: jupyter_protocol::KernelInfoReply) {
+            self.kernel_info = Some(info);
+        }
+
+        fn force_shutdown(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) -> Task<anyhow::Result<()>> {
+            Task::ready(Ok(()))
+        }
+
+        fn kill(&mut self) {}
+    }
+
+    #[gpui::test]
+    async fn test_variable_explorer_auto_refresh_manual_refresh_and_inspect(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::notebook::INSPECTION_EXPRESSION_KEY;
+        use jupyter_protocol::{
+            ExecuteReply, ExecutionCount, ExpressionResult, Media, MediaType, ReplyStatus,
+        };
+        use std::collections::HashMap as StdHashMap;
+
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/notebooks"),
+            json!({ "test.ipynb": NOTEBOOK_WITH_ONE_CODE_CELL }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [path!("/notebooks").as_ref()], cx).await;
+        cx.update(|cx| ReplStore::init(fs.clone(), cx));
+
+        let project_path = project.read_with(cx, |project, cx| ProjectPath {
+            worktree_id: project.worktrees(cx).next().unwrap().read(cx).id(),
+            path: rel_path("test.ipynb").into(),
+        });
+
+        let notebook_item = cx
+            .update(|cx| {
+                NotebookItem::try_open(&project, &project_path, cx)
+                    .expect("ipynb files should open")
+            })
+            .await
+            .expect("notebook should parse");
+
+        let cx = cx.add_empty_window();
+        let editor = cx.update(|window, cx| {
+            cx.new(|cx| NotebookEditor::new(project.clone(), notebook_item, window, cx))
+        });
+
+        let (request_tx, mut request_rx) = futures::channel::mpsc::channel(16);
+        let (stdin_tx, _stdin_rx) = futures::channel::mpsc::channel(16);
+
+        editor.update(cx, |editor, cx| {
+            editor.kernel = Kernel::RunningKernel(Box::new(FakeRunningKernel {
+                request_tx,
+                stdin_tx,
+                working_directory: PathBuf::from("/notebooks"),
+                execution_state: ExecutionState::Idle,
+                kernel_info: None,
+            }));
+            editor.sync_variable_explorer_kernel_state(cx);
+        });
+
+        // Execute cell 0.
+        editor.update_in(cx, |editor, window, cx| {
+            editor.run_current_cell(&Run, window, cx);
+        });
+
+        let cell_request = request_rx
+            .try_recv()
+            .expect("cell execute request should be sent");
+        assert!(matches!(
+            &cell_request.content,
+            JupyterMessageContent::ExecuteRequest(req) if !req.silent && req.store_history
+        ));
+
+        // Deliver cell ExecuteReply -> triggers silent auto-refresh.
+        let cell_reply = JupyterMessage::new(
+            ExecuteReply {
+                status: ReplyStatus::Ok,
+                execution_count: ExecutionCount::new(1),
+                payload: Vec::new(),
+                user_expressions: None,
+                error: None,
+            },
+            Some(&cell_request),
+        );
+
+        editor.update_in(cx, |editor, window, cx| {
+            editor.route(&cell_reply, window, cx);
+        });
+
+        let inspect_request = request_rx
+            .try_recv()
+            .expect("auto-refresh should send silent execute_request");
+        match &inspect_request.content {
+            JupyterMessageContent::ExecuteRequest(req) => {
+                assert!(req.silent, "variable inspection must be silent");
+                assert!(
+                    !req.store_history,
+                    "variable inspection must not store history"
+                );
+                assert!(
+                    req.user_expressions
+                        .as_ref()
+                        .is_some_and(|map| map.contains_key(INSPECTION_EXPRESSION_KEY))
+                );
+            }
+            other => panic!("expected ExecuteRequest, got {other:?}"),
+        }
+
+        // Deliver silent variable list reply.
+        let mut list_expressions = StdHashMap::new();
+        list_expressions.insert(
+            INSPECTION_EXPRESSION_KEY.to_string(),
+            ExpressionResult::Ok {
+                data: Media::new(vec![MediaType::Plain(
+                    json!({
+                        "variables": [
+                            { "name": "weights", "type": "ndarray", "shape": "(4, 4)", "value": "array([[1.0]])" }
+                        ],
+                        "total_count": 1,
+                        "truncated": false
+                    })
+                    .to_string(),
+                )]),
+                metadata: serde_json::Map::new(),
+            },
+        );
+        let list_reply = JupyterMessage::new(
+            ExecuteReply {
+                status: ReplyStatus::Ok,
+                execution_count: ExecutionCount::new(1),
+                payload: Vec::new(),
+                user_expressions: Some(list_expressions),
+                error: None,
+            },
+            Some(&inspect_request),
+        );
+
+        editor.update_in(cx, |editor, window, cx| {
+            editor.route(&list_reply, window, cx);
+        });
+
+        // Verify variables updated without polluting cell outputs.
+        editor.read_with(cx, |editor, cx| {
+            let explorer = editor.variable_explorer.read(cx);
+            assert_eq!(explorer.variables().len(), 1);
+            assert_eq!(explorer.variables()[0].name, "weights");
+            assert_eq!(explorer.variables()[0].shape.as_deref(), Some("(4, 4)"));
+
+            let cell_id = editor.cell_order.first().expect("cell exists");
+            let Some(Cell::Code(cell)) = editor.cell_map.get(cell_id) else {
+                panic!("expected code cell");
+            };
+            assert!(
+                !cell.read(cx).has_outputs(),
+                "silent inspection reply must not leak into cell outputs"
+            );
+        });
+
+        // Click variable to inspect -> triggers silent detail request.
+        editor.update_in(cx, |editor, window, cx| {
+            editor.toggle_variable_explorer(&ToggleVariableExplorer, window, cx);
+            editor.variable_explorer.update(cx, |explorer, cx| {
+                explorer.select_variable("weights".to_string(), cx);
+            });
+        });
+
+        let detail_request = request_rx
+            .try_recv()
+            .expect("selecting a variable should send detail inspection request");
+        assert!(matches!(
+            &detail_request.content,
+            JupyterMessageContent::ExecuteRequest(req) if req.silent && !req.store_history
+        ));
+
+        let mut detail_expressions = StdHashMap::new();
+        detail_expressions.insert(
+            INSPECTION_EXPRESSION_KEY.to_string(),
+            ExpressionResult::Ok {
+                data: Media::new(vec![MediaType::Plain(
+                    json!({
+                        "found": true,
+                        "variable": {
+                            "name": "weights",
+                            "type": "numpy.ndarray",
+                            "shape": "(4, 4)",
+                            "dtype": "float64",
+                            "memory_bytes": 128,
+                            "value": "array([[1.0, 0.0]])",
+                            "truncated": false
+                        }
+                    })
+                    .to_string(),
+                )]),
+                metadata: serde_json::Map::new(),
+            },
+        );
+        let detail_reply = JupyterMessage::new(
+            ExecuteReply {
+                status: ReplyStatus::Ok,
+                execution_count: ExecutionCount::new(1),
+                payload: Vec::new(),
+                user_expressions: Some(detail_expressions),
+                error: None,
+            },
+            Some(&detail_request),
+        );
+
+        editor.update_in(cx, |editor, window, cx| {
+            editor.route(&detail_reply, window, cx);
+        });
+
+        editor.read_with(cx, |editor, cx| {
+            let detail = editor
+                .variable_explorer
+                .read(cx)
+                .selected_variable_detail()
+                .expect("detail should be populated");
+            assert_eq!(detail.type_name, "numpy.ndarray");
+            assert_eq!(detail.memory_bytes, Some(128));
+        });
+
+        // Disabling auto-refresh suppresses automatic refresh on cell completion,
+        // while manual RefreshVariables still triggers inspection.
+        editor.update(cx, |editor, cx| {
+            editor.variable_explorer.update(cx, |explorer, cx| {
+                explorer.set_auto_refresh(false, cx);
+            });
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            editor.run_current_cell(&Run, window, cx);
+        });
+        let second_cell_request = request_rx
+            .try_recv()
+            .expect("second cell request should be sent");
+        let second_cell_reply = JupyterMessage::new(
+            ExecuteReply {
+                status: ReplyStatus::Ok,
+                execution_count: ExecutionCount::new(2),
+                payload: Vec::new(),
+                user_expressions: None,
+                error: None,
+            },
+            Some(&second_cell_request),
+        );
+        editor.update_in(cx, |editor, window, cx| {
+            editor.route(&second_cell_reply, window, cx);
+        });
+        assert!(
+            request_rx.try_recv().is_err(),
+            "auto-refresh off should not send automatic inspection request"
+        );
+
+        editor.update_in(cx, |editor, window, cx| {
+            editor.handle_refresh_variables(&RefreshVariables, window, cx);
+        });
+        let manual_request = request_rx
+            .try_recv()
+            .expect("manual refresh should send silent inspection request");
+        assert!(matches!(
+            &manual_request.content,
+            JupyterMessageContent::ExecuteRequest(req) if req.silent && !req.store_history
+        ));
     }
 }
