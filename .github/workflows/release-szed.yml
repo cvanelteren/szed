@@ -355,16 +355,42 @@ jobs:
           draft: true
           prerelease: true
           body: |
-            **szed (Scientific Zed)** is an experimental fork tracking upstream `zed/main` that prototypes a generic GPUI custom-view extension system and reference science extensions (PDF viewer, LaTeX SyncTeX, Typst watch/preview, Jupyter notebooks) — built with the explicit goal of becoming part of main Zed.
+            `szed` (Scientific Zed) is an experimental fork of Zed for scientific computing and academic writing. It tracks upstream `zed/main` and prototypes a generic GPUI custom-view extension system. The goal is upstream adoption in main Zed.
 
-            ### Available Packages
-            - **Debian / Ubuntu / Pop!_OS / Mint**: `.deb` (`amd64`, `arm64`)
-            - **Fedora / RHEL / openSUSE**: `.rpm` (`x86_64`, `aarch64`)
-            - **Universal Linux (Arch, NixOS, etc.)**: `.tar.gz` (`x86_64`, `aarch64`)
-            - **macOS (Apple Silicon)**: `.tar.gz` (`aarch64-apple-darwin`)
-            - **Windows**: `.zip` (`x86_64-pc-windows-msvc`)
+            ## Highlights
 
-            ### Quick Start (Tarball)
+            - Native GPUI PDF viewer, LaTeX SyncTeX, and Typst live preview (`typst watch`) built on `extension_views` and `extension_sidecar`.
+            - Jupyter notebook editor with lossless save, cell-type switcher, command-mode shortcuts, and a live Notebook Variable Explorer drawer.
+            - Native Orca Chats dock panel (`Ctrl+Alt+O`) to browse local Orca sessions, read Markdown transcripts, attach active files, start new chats, and send replies.
+
+            ## Feature screenshots
+
+            | Native GPUI PDF viewer | Typst live preview (`typst watch`) |
+            | :---: | :---: |
+            | ![PDF viewer](https://raw.githubusercontent.com/cvanelteren/szed/main/assets/szed/pdf-viewer.png) | ![Typst live preview](https://raw.githubusercontent.com/cvanelteren/szed/main/assets/szed/typst-watch.png) |
+
+            | Jupyter notebook editor | Notebook Variable Explorer |
+            | :---: | :---: |
+            | ![Jupyter notebook](https://raw.githubusercontent.com/cvanelteren/szed/main/assets/szed/notebook.png) | ![Notebook Variable Explorer](https://raw.githubusercontent.com/cvanelteren/szed/main/assets/szed/notebook-variable-explorer.png) |
+
+            ### Orca Chats dock panel
+
+            ![Orca Chats dock panel in szed](https://raw.githubusercontent.com/cvanelteren/szed/main/assets/szed/orca-panel.png)
+
+            ## Available packages
+
+            - Debian, Ubuntu, Pop!_OS, and Mint: `.deb` (`amd64`, `arm64`)
+            - Fedora, RHEL, and openSUSE: `.rpm` (`x86_64`, `aarch64`)
+            - Universal Linux (Arch, NixOS, and others): `.tar.gz` (`x86_64`, `aarch64`)
+            - macOS (Apple Silicon): `.tar.gz` (`aarch64-apple-darwin`)
+            - Windows: `.zip` (`x86_64-pc-windows-msvc`)
+
+            ## Quick start (tarball)
+
+            1. Extract the archive and enter the folder.
+            2. Run the extension install script.
+            3. Start `szed`.
+
             ```bash
             tar -xzf szed-*.tar.gz
             cd szed-*/
@@ -372,11 +398,12 @@ jobs:
             ./bin/szed
             ```
 
-            ### Runtime Dependencies
-            - **PDF Viewer**: `poppler-utils` (`pdftoppm`, `pdfinfo`, `pdftotext`)
-            - **LaTeX SyncTeX**: `synctex` (TeX Live) and/or `texlab`
-            - **Typst**: `typst` and optionally `tinymist`
-            - **Experimental Jupyter Notebook Editor**: launch with `LOCAL_NOTEBOOK_DEV=1`
+            ## Runtime dependencies
+
+            - Install `poppler-utils` (`pdftoppm`, `pdfinfo`, `pdftotext`) for the PDF viewer.
+            - Install `synctex` (from TeX Live) or `texlab` for LaTeX SyncTeX.
+            - Install `typst` (and optionally `tinymist`) for Typst live preview.
+            - Set `LOCAL_NOTEBOOK_DEV=1` before you start `szed` to use the experimental Jupyter notebook editor.
           files: |
             artifacts/szed-*.tar.gz
             artifacts/szed-*.tar.gz.sha256

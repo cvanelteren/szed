@@ -39,6 +39,7 @@ Built so **anyone** can write native GPUI views and workspace commands for Zed i
 
 ### 3. Jupyter Notebook Ergonomics (`crates/repl/src/notebook`)
 - **Lossless save & clipboard** — Preserves full `nbformat` outputs (plots, tables, JSON, Markdown, stderr) and Markdown attachments across save and copy/cut/paste, marking clean only after write succeeds.
+- **Notebook Variable Explorer** (`variable_explorer.rs`) — Toggleable `Variables` drawer in the notebook status bar that lists live kernel variables via silent inspection, filters by name/type/value, and inspects shape, dtype, memory usage, and full values.
 - **Cell-type switcher dropdown** (`Code` / `Markdown` / `Raw`) right next to the Kernel Selector.
 - **Standard Jupyter Command-Mode shortcuts** (`Escape`): `a`/`b` (insert above/below), `m`/`y` (convert to Markdown/Code), `j`/`k` (navigate), `c`/`x`/`v` (copy/cut/paste cell), `Shift+M` (merge below), `i i` (interrupt), `0 0` (restart), plus `Run All Above`, `Run All Below`, and `Clear Cell Output`.
 
@@ -51,8 +52,17 @@ Built so **anyone** can write native GPUI views and workspace commands for Zed i
 
 ## Screenshots
 
+### Science Extensions & Notebooks
+| Native GPUI PDF Viewer | Typst Live Preview (`typst watch`) |
+| :---: | :---: |
+| ![PDF viewer](./assets/szed/pdf-viewer.png) | ![Typst live preview](./assets/szed/typst-watch.png) |
+
+| Jupyter Notebook Editor | Notebook Variable Explorer |
+| :---: | :---: |
+| ![Jupyter notebook](./assets/szed/notebook.png) | ![Notebook Variable Explorer](./assets/szed/notebook-variable-explorer.png) |
+
 ### Orca Chats Dock Panel
-![Orca Chats dock panel in szed](./assets/szed/orca-panel.png)
+![Orca Chats dock panel alongside LaTeX and Typst files in szed](./assets/szed/orca-panel.png)
 
 <details>
 <summary>Inline New Orca Chat launcher</summary>
@@ -60,11 +70,6 @@ Built so **anyone** can write native GPUI views and workspace commands for Zed i
 ![Inline New Orca Chat launcher in szed](./assets/szed/orca-panel-new-chat.png)
 
 </details>
-
-### Science Extensions & Notebooks
-| Native GPUI PDF Viewer | Typst Live Preview (`typst watch`) | Jupyter Notebook Editor |
-| :---: | :---: | :---: |
-| ![PDF viewer](./assets/szed/pdf-viewer.png) | ![Typst live preview](./assets/szed/typst-watch.png) | ![Jupyter notebook](./assets/szed/notebook.png) |
 
 ---
 
