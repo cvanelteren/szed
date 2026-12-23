@@ -10,6 +10,14 @@ on:
         description: "Release tag name to label artifacts (builds the dispatched ref, e.g. szed-v0.1.0)"
         required: true
         default: "szed-v0.1.0"
+      platforms:
+        description: "Which platforms to build"
+        type: choice
+        required: false
+        default: "all"
+        options:
+          - all
+          - macos-only
 
 permissions:
   contents: write
@@ -18,28 +26,29 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prepare-matrix:
+    name: Select target matrix
+    runs-on: ubuntu-latest
+    outputs:
+      unix_matrix: ${{ steps.set-matrix.outputs.unix_matrix }}
+    steps:
+      - name: Compute Unix build matrix
+        id: set-matrix
+        run: |
+          if [[ "${{ inputs.platforms }}" == "macos-only" ]]; then
+            echo 'unix_matrix=[{"os":"macos-15","target":"aarch64-apple-darwin","deb_arch":"","rpm_arch":"","package_linux":false}]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'unix_matrix=[{"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","deb_arch":"amd64","rpm_arch":"x86_64","package_linux":true},{"os":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu","deb_arch":"arm64","rpm_arch":"aarch64","package_linux":true},{"os":"macos-15","target":"aarch64-apple-darwin","deb_arch":"","rpm_arch":"","package_linux":false}]' >> "$GITHUB_OUTPUT"
+          fi
+
   build-unix:
     name: Build szed (${{ matrix.target }})
+    needs: [prepare-matrix]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            deb_arch: amd64
-            rpm_arch: x86_64
-            package_linux: true
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            deb_arch: arm64
-            rpm_arch: aarch64
-            package_linux: true
-          - os: macos-15
-            target: aarch64-apple-darwin
-            deb_arch: ""
-            rpm_arch: ""
-            package_linux: false
+        include: ${{ fromJSON(needs.prepare-matrix.outputs.unix_matrix) }}
 
     steps:
       - name: Checkout repository
@@ -270,6 +279,7 @@ jobs:
 
   build-windows:
     name: Build szed (x86_64-pc-windows-msvc)
+    if: inputs.platforms != 'macos-only'
     runs-on: windows-2022
     steps:
       - name: Checkout repository
@@ -347,7 +357,19 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Upload macOS artifact to existing release
+        if: inputs.platforms == 'macos-only'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ inputs.tag }}" \
+            artifacts/szed-*-aarch64-apple-darwin.tar.gz \
+            artifacts/szed-*-aarch64-apple-darwin.tar.gz.sha256 \
+            --repo "${{ github.repository }}" \
+            --clobber
+
       - name: Create Draft GitHub Release
+        if: inputs.platforms != 'macos-only'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}

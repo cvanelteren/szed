@@ -1,12 +1,12 @@
 use std::env;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::Value;
+use util::command::Stdio;
 
 pub const ORCA_SESSION_ID_PREFIX: &str = "orca_session_id:";
 pub const DEFAULT_TRANSCRIPT_LIMIT: usize = 40;
