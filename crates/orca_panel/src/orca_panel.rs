@@ -9,8 +9,9 @@ use editor::{Editor, EditorEvent, ToPoint as _, actions::MoveToEnd};
 use gpui::{
     Action, AnyElement, App, AppContext as _, ClipboardItem, Context, ElementId, Entity, EntityId,
     EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyContext,
-    ParentElement, Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled, Subscription, Task, WeakEntity, Window, actions, div, px,
+    ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, WeakEntity, Window, actions, div,
+    px,
 };
 use language::LanguageRegistry;
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
@@ -19,7 +20,7 @@ use text::{Point as TextPoint, ToOffset as _, ToPoint as _};
 use theme::ActiveTheme as _;
 use ui::{
     Button, ButtonSize, ButtonStyle, Color, Icon, IconButton, IconName, IconSize, Label, LabelSize,
-    ScrollAxes, Scrollbars, Tooltip, WithScrollbar as _, prelude::*,
+    Tooltip, WithScrollbar as _, prelude::*,
 };
 use util::ResultExt as _;
 use workspace::{
@@ -180,9 +181,17 @@ struct StatusNotice {
     is_error: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TranscriptScrollTarget {
+    Top,
+    Entry(usize),
+    PendingOutbound(usize),
+}
+
 struct RenderedTranscriptEntry {
     item: DisplayTranscriptItem,
     markdown: Option<Entity<Markdown>>,
+    _markdown_subscription: Option<Subscription>,
 }
 
 pub struct OrcaPanel {
@@ -229,6 +238,8 @@ pub struct OrcaPanel {
 
     sessions_scroll_handle: ScrollHandle,
     transcript_scroll_handle: ScrollHandle,
+    transcript_scroll_anchor: Option<TranscriptScrollTarget>,
+    preserve_transcript_scroll_on_next_update: bool,
 
     poll_task: Option<Task<()>>,
     _sessions_task: Option<Task<()>>,
@@ -343,6 +354,8 @@ impl OrcaPanel {
             transcript_refresh_in_flight: false,
             sessions_scroll_handle: ScrollHandle::new(),
             transcript_scroll_handle: ScrollHandle::new(),
+            transcript_scroll_anchor: None,
+            preserve_transcript_scroll_on_next_update: false,
             poll_task: None,
             _sessions_task: None,
             _transcript_task: None,
@@ -555,6 +568,9 @@ impl OrcaPanel {
                                 panel.selected_session_id = None;
                                 panel.transcript = None;
                                 panel.rendered_entries.clear();
+                                panel.transcript_scroll_anchor = None;
+                                panel.preserve_transcript_scroll_on_next_update = false;
+                                panel.scroll_to_transcript_target(TranscriptScrollTarget::Top);
                             }
                         }
                     }
@@ -591,6 +607,9 @@ impl OrcaPanel {
         self.transcript_error = None;
         self.transcript_refresh_in_flight = false;
         self.transcript_request_generation = self.transcript_request_generation.wrapping_add(1);
+        self.transcript_scroll_anchor = Some(TranscriptScrollTarget::Top);
+        self.preserve_transcript_scroll_on_next_update = false;
+        self.scroll_to_transcript_target(TranscriptScrollTarget::Top);
         self.refresh_selected_transcript(true, window, cx);
         cx.notify();
     }
@@ -642,6 +661,7 @@ impl OrcaPanel {
                         panel.apply_transcript_update(transcript, cx);
                     }
                     Err(err) => {
+                        panel.preserve_transcript_scroll_on_next_update = false;
                         let friendly = if let Some(api_error) = err.downcast_ref::<OrcaApiError>() {
                             if api_error.code == "agent_no_transcript" {
                                 format!(
@@ -664,6 +684,12 @@ impl OrcaPanel {
     }
 
     fn apply_transcript_update(&mut self, transcript: OrcaTranscript, cx: &mut Context<Self>) {
+        // Sample scroll state before mutating pending_outbound/rendered_entries so child
+        // indices match the layout currently recorded on transcript_scroll_handle.
+        let previous_target = self.transcript_scroll_anchor;
+        let was_anchored = self.is_anchored_to_current_target();
+        let was_near_bottom = self.is_transcript_near_bottom();
+
         // Clear any optimistic outbound bubbles once the transcript echoes them back.
         let session_id = transcript.orca_session_id.clone();
         self.pending_outbound.retain(|pending| {
@@ -689,29 +715,208 @@ impl OrcaPanel {
             return;
         }
 
-        let was_near_bottom = self.is_transcript_near_bottom();
+        let preserve_scroll = std::mem::take(&mut self.preserve_transcript_scroll_on_next_update);
+        let previous_entries = std::mem::take(&mut self.rendered_entries);
+        let mut previous_iter = previous_entries.into_iter();
         let grouped = group_transcript_entries(&transcript.entries);
         let language_registry = self.language_registry(cx);
 
         self.rendered_entries = grouped
             .into_iter()
             .map(|item| {
-                let markdown = match &item {
-                    DisplayTranscriptItem::Message { text, .. } => {
-                        let text = SharedString::from(text.clone());
-                        let registry = language_registry.clone();
-                        Some(cx.new(|cx| Markdown::new(text, registry, None, cx)))
+                let previous_entry = previous_iter.next();
+                let (markdown, markdown_subscription) = match &item {
+                    DisplayTranscriptItem::Message { role, text } => {
+                        let reused = match previous_entry {
+                            Some(RenderedTranscriptEntry {
+                                item:
+                                    DisplayTranscriptItem::Message {
+                                        role: prev_role,
+                                        text: prev_text,
+                                    },
+                                markdown: Some(existing_markdown),
+                                _markdown_subscription: existing_subscription,
+                            }) if prev_role == *role && prev_text == *text => {
+                                Some((existing_markdown, existing_subscription))
+                            }
+                            Some(RenderedTranscriptEntry {
+                                item:
+                                    DisplayTranscriptItem::Message {
+                                        role: prev_role,
+                                        text: prev_text,
+                                    },
+                                markdown: Some(existing_markdown),
+                                _markdown_subscription: existing_subscription,
+                            }) if prev_role == *role && text.starts_with(&prev_text) => {
+                                let updated_text = SharedString::from(text.clone());
+                                existing_markdown.update(cx, |markdown, cx| {
+                                    markdown.replace(updated_text, cx);
+                                });
+                                Some((existing_markdown, existing_subscription))
+                            }
+                            _ => None,
+                        };
+
+                        if let Some((markdown, subscription)) = reused {
+                            (Some(markdown), subscription)
+                        } else {
+                            let text = SharedString::from(text.clone());
+                            let registry = language_registry.clone();
+                            let markdown = cx.new(|cx| Markdown::new(text, registry, None, cx));
+                            let subscription = cx.observe(&markdown, |this, _, cx| {
+                                // Markdown parses asynchronously, so re-apply top-of-response
+                                // alignment once parsed heights settle unless the user scrolled.
+                                if let Some(target) = this.transcript_scroll_anchor {
+                                    if this.is_anchored_to_current_target() {
+                                        this.scroll_to_transcript_target(target);
+                                    } else {
+                                        this.transcript_scroll_anchor = None;
+                                    }
+                                }
+                                cx.notify();
+                            });
+                            (Some(markdown), Some(subscription))
+                        }
                     }
-                    _ => None,
+                    _ => (None, None),
                 };
-                RenderedTranscriptEntry { item, markdown }
+                RenderedTranscriptEntry {
+                    item,
+                    markdown,
+                    _markdown_subscription: markdown_subscription,
+                }
             })
             .collect();
         self.transcript = Some(transcript);
 
-        if was_empty || was_near_bottom {
-            self.transcript_scroll_handle.scroll_to_bottom();
+        let next_target = self.latest_transcript_scroll_target();
+        let target_changed = previous_target != Some(next_target);
+        let should_scroll = if preserve_scroll {
+            false
+        } else if was_empty {
+            true
+        } else if target_changed {
+            was_anchored || was_near_bottom
+        } else {
+            was_anchored
+        };
+
+        if should_scroll {
+            self.transcript_scroll_anchor = Some(next_target);
+            self.scroll_to_transcript_target(next_target);
+        } else {
+            self.transcript_scroll_anchor = None;
         }
+    }
+
+    fn can_load_older_transcript(&self) -> bool {
+        self.transcript.as_ref().is_some_and(|transcript| {
+            transcript.limited && self.transcript_limit < MAX_TRANSCRIPT_LIMIT
+        })
+    }
+
+    fn latest_transcript_scroll_target(&self) -> TranscriptScrollTarget {
+        if let Some(session_id) = self.selected_session_id.as_deref() {
+            let pending_count = self
+                .pending_outbound
+                .iter()
+                .filter(|pending| pending.session_id == session_id)
+                .count();
+            if pending_count > 0 {
+                return TranscriptScrollTarget::PendingOutbound(pending_count - 1);
+            }
+        }
+        latest_transcript_scroll_target_for_items(
+            self.rendered_entries.iter().map(|entry| &entry.item),
+        )
+    }
+
+    fn transcript_child_index(&self, target: TranscriptScrollTarget) -> Option<usize> {
+        let mut child_index = 0usize;
+        if self.can_load_older_transcript() {
+            child_index += 1;
+        }
+        if self.transcript_error.is_some()
+            || (self.transcript_loading && self.rendered_entries.is_empty())
+        {
+            child_index += 1;
+        }
+
+        match target {
+            TranscriptScrollTarget::Top => Some(0),
+            TranscriptScrollTarget::Entry(target_entry_index) => {
+                for (index, entry) in self.rendered_entries.iter().enumerate() {
+                    if matches!(entry.item, DisplayTranscriptItem::ToolGroup { .. })
+                        && !self.show_tools
+                    {
+                        continue;
+                    }
+                    if index == target_entry_index {
+                        return Some(child_index);
+                    }
+                    child_index += 1;
+                }
+                None
+            }
+            TranscriptScrollTarget::PendingOutbound(target_pending_index) => {
+                for entry in &self.rendered_entries {
+                    if matches!(entry.item, DisplayTranscriptItem::ToolGroup { .. })
+                        && !self.show_tools
+                    {
+                        continue;
+                    }
+                    child_index += 1;
+                }
+                let session_id = self.selected_session_id.as_deref()?;
+                let pending_count = self
+                    .pending_outbound
+                    .iter()
+                    .filter(|pending| pending.session_id == session_id)
+                    .count();
+                (target_pending_index < pending_count).then_some(child_index + target_pending_index)
+            }
+        }
+    }
+
+    fn scroll_to_transcript_target(&self, target: TranscriptScrollTarget) {
+        match target {
+            TranscriptScrollTarget::Top => {
+                self.transcript_scroll_handle.scroll_to_item(0);
+                self.transcript_scroll_handle.set_offset(Point::default());
+            }
+            TranscriptScrollTarget::Entry(_) | TranscriptScrollTarget::PendingOutbound(_) => {
+                if let Some(child_index) = self.transcript_child_index(target) {
+                    self.transcript_scroll_handle
+                        .scroll_to_top_of_item(child_index);
+                }
+            }
+        }
+    }
+
+    fn is_anchored_to_current_target(&self) -> bool {
+        let Some(target) = self.transcript_scroll_anchor else {
+            return false;
+        };
+        let max_offset = self.transcript_scroll_handle.max_offset().y;
+        if max_offset <= px(1.) {
+            return true;
+        }
+        let current_offset_y = self.transcript_scroll_handle.offset().y;
+        let expected_offset_y = match target {
+            TranscriptScrollTarget::Top => px(0.),
+            TranscriptScrollTarget::Entry(_) | TranscriptScrollTarget::PendingOutbound(_) => {
+                let Some(child_index) = self.transcript_child_index(target) else {
+                    return false;
+                };
+                let Some(item_bounds) = self.transcript_scroll_handle.bounds_for_item(child_index)
+                else {
+                    return true;
+                };
+                let viewport_top = self.transcript_scroll_handle.bounds().top();
+                (viewport_top - item_bounds.top()).clamp(-max_offset, px(0.))
+            }
+        };
+        (current_offset_y - expected_offset_y).abs() <= px(24.)
     }
 
     fn is_transcript_near_bottom(&self) -> bool {
@@ -729,6 +934,7 @@ impl OrcaPanel {
             return;
         }
         self.transcript_limit = MAX_TRANSCRIPT_LIMIT;
+        self.preserve_transcript_scroll_on_next_update = true;
         self.refresh_selected_transcript(true, window, cx);
     }
 
@@ -797,7 +1003,15 @@ impl OrcaPanel {
             },
             steer_now,
         });
-        self.transcript_scroll_handle.scroll_to_bottom();
+        let pending_index = self
+            .pending_outbound
+            .iter()
+            .filter(|pending| pending.session_id == session_id)
+            .count()
+            .saturating_sub(1);
+        let target = TranscriptScrollTarget::PendingOutbound(pending_index);
+        self.transcript_scroll_anchor = Some(target);
+        self.scroll_to_transcript_target(target);
         cx.notify();
 
         let transport = Arc::clone(&self.transport);
@@ -1745,13 +1959,18 @@ impl OrcaPanel {
             )
             .child(
                 div()
-                    .id("orca-sessions-scroll")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.sessions_scroll_handle)
-                    .custom_scrollbars(Scrollbars::new(ScrollAxes::Vertical), window, cx)
-                    .child(list_content),
+                    .child(
+                        div()
+                            .id("orca-sessions-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.sessions_scroll_handle)
+                            .child(list_content),
+                    )
+                    .vertical_scrollbar_for(&self.sessions_scroll_handle, window, cx),
             )
     }
 
@@ -1800,9 +2019,7 @@ impl OrcaPanel {
             .and_then(|transcript| transcript.state.as_ref())
             .unwrap_or(&session.state);
         let state_color = Self::state_color(live_state, cx);
-        let can_load_older = self.transcript.as_ref().is_some_and(|transcript| {
-            transcript.limited && self.transcript_limit < MAX_TRANSCRIPT_LIMIT
-        });
+        let can_load_older = self.can_load_older_transcript();
 
         let chat_header = div()
             .flex()
@@ -1880,7 +2097,13 @@ impl OrcaPanel {
                             "Show or hide tool call summaries in transcript",
                         ))
                         .on_click(cx.listener(|this, _, _window, cx| {
+                            let keep_target = this
+                                .transcript_scroll_anchor
+                                .filter(|_| this.is_anchored_to_current_target());
                             this.show_tools = !this.show_tools;
+                            if let Some(target) = keep_target {
+                                this.scroll_to_transcript_target(target);
+                            }
                             cx.notify();
                         })),
                     )
@@ -1895,11 +2118,19 @@ impl OrcaPanel {
             );
 
         let markdown_style = MarkdownStyle::themed(MarkdownFont::Agent, window, cx);
-        let mut messages_column = div().flex().flex_col().gap_2().p_2p5();
+        let mut transcript_list = div()
+            .id("orca-transcript-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.transcript_scroll_handle)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2p5();
 
         if can_load_older {
-            messages_column = messages_column.child(
-                div().flex().justify_center().child(
+            transcript_list = transcript_list.child(
+                div().flex().flex_shrink_0().justify_center().child(
                     Button::new(
                         "orca-load-older",
                         format!("Load up to {MAX_TRANSCRIPT_LIMIT} messages"),
@@ -1915,8 +2146,9 @@ impl OrcaPanel {
 
         if let Some(transcript_error) = &self.transcript_error {
             let error_color = cx.theme().status().warning;
-            messages_column = messages_column.child(
+            transcript_list = transcript_list.child(
                 div()
+                    .flex_shrink_0()
                     .p_2p5()
                     .rounded_md()
                     .border_1()
@@ -1927,8 +2159,9 @@ impl OrcaPanel {
                     .child(transcript_error.clone()),
             );
         } else if self.transcript_loading && self.rendered_entries.is_empty() {
-            messages_column = messages_column.child(
+            transcript_list = transcript_list.child(
                 div()
+                    .flex_shrink_0()
                     .p_3()
                     .text_xs()
                     .text_color(cx.theme().colors().text_muted)
@@ -1940,8 +2173,9 @@ impl OrcaPanel {
                 .iter()
                 .all(|pending| pending.session_id != session.orca_session_id)
         {
-            messages_column = messages_column.child(
+            transcript_list = transcript_list.child(
                 div()
+                    .flex_shrink_0()
                     .p_3()
                     .text_xs()
                     .text_color(cx.theme().colors().text_muted)
@@ -1988,13 +2222,14 @@ impl OrcaPanel {
                             .into_any_element()
                     };
 
-                    messages_column = messages_column.child(
+                    transcript_list = transcript_list.child(
                         div()
                             .id(ElementId::Name(SharedString::from(format!(
                                 "orca-msg-{index}"
                             ))))
                             .flex()
                             .flex_col()
+                            .flex_shrink_0()
                             .gap_1()
                             .p_2()
                             .rounded_md()
@@ -2048,10 +2283,11 @@ impl OrcaPanel {
                         continue;
                     }
                     let summary = format_tool_group_summary(tools);
-                    messages_column = messages_column.child(
+                    transcript_list = transcript_list.child(
                         div()
                             .flex()
                             .flex_row()
+                            .flex_shrink_0()
                             .items_center()
                             .gap_1p5()
                             .px_2()
@@ -2076,10 +2312,11 @@ impl OrcaPanel {
                 }
                 DisplayTranscriptItem::Error { text } => {
                     let error_color = cx.theme().status().error;
-                    messages_column = messages_column.child(
+                    transcript_list = transcript_list.child(
                         div()
                             .flex()
                             .flex_col()
+                            .flex_shrink_0()
                             .gap_0p5()
                             .p_2()
                             .rounded_md()
@@ -2102,8 +2339,9 @@ impl OrcaPanel {
                     );
                 }
                 DisplayTranscriptItem::Other { kind, summary } => {
-                    messages_column = messages_column.child(
+                    transcript_list = transcript_list.child(
                         div()
+                            .flex_shrink_0()
                             .px_2()
                             .py_1()
                             .rounded_sm()
@@ -2129,10 +2367,11 @@ impl OrcaPanel {
             } else {
                 pending.status_label.clone()
             };
-            messages_column = messages_column.child(
+            transcript_list = transcript_list.child(
                 div()
                     .flex()
                     .flex_col()
+                    .flex_shrink_0()
                     .gap_1()
                     .p_2()
                     .rounded_md()
@@ -2299,16 +2538,53 @@ impl OrcaPanel {
             .child(chat_header)
             .child(
                 div()
-                    .id("orca-transcript-scroll")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.transcript_scroll_handle)
-                    .custom_scrollbars(Scrollbars::new(ScrollAxes::Vertical), window, cx)
-                    .child(messages_column),
+                    .child(transcript_list)
+                    .vertical_scrollbar_for(&self.transcript_scroll_handle, window, cx),
             )
             .child(composer)
             .into_any_element()
+    }
+}
+
+fn is_user_message_item(item: &DisplayTranscriptItem) -> bool {
+    matches!(
+        item,
+        DisplayTranscriptItem::Message { role, .. } if role.eq_ignore_ascii_case("user")
+    )
+}
+
+fn is_agent_response_item(item: &DisplayTranscriptItem) -> bool {
+    match item {
+        DisplayTranscriptItem::Message { role, .. } => !role.eq_ignore_ascii_case("user"),
+        DisplayTranscriptItem::Error { .. } => true,
+        DisplayTranscriptItem::ToolGroup { .. } | DisplayTranscriptItem::Other { .. } => false,
+    }
+}
+
+fn latest_transcript_scroll_target_for_items<'a>(
+    items: impl IntoIterator<Item = &'a DisplayTranscriptItem>,
+) -> TranscriptScrollTarget {
+    let mut latest_agent_index = None;
+    let mut latest_user_index = None;
+
+    for (index, item) in items.into_iter().enumerate() {
+        if is_agent_response_item(item) {
+            latest_agent_index = Some(index);
+        } else if is_user_message_item(item) {
+            latest_user_index = Some(index);
+        }
+    }
+
+    match (latest_agent_index, latest_user_index) {
+        (Some(agent_index), Some(user_index)) if agent_index > user_index => {
+            TranscriptScrollTarget::Entry(agent_index)
+        }
+        (Some(agent_index), None) => TranscriptScrollTarget::Entry(agent_index),
+        (_, Some(user_index)) => TranscriptScrollTarget::Entry(user_index),
+        (None, None) => TranscriptScrollTarget::Top,
     }
 }
 
@@ -3660,5 +3936,384 @@ mod tests {
                     .is_some_and(|n| n.is_error && n.message.contains("read-only"))
             );
         });
+    }
+
+    #[test]
+    fn resolves_latest_transcript_scroll_target_for_new_chats_and_responses() {
+        assert_eq!(
+            latest_transcript_scroll_target_for_items(&[]),
+            TranscriptScrollTarget::Top
+        );
+
+        let user_only = [DisplayTranscriptItem::Message {
+            role: "user".to_string(),
+            text: "Start a new chat".to_string(),
+        }];
+        assert_eq!(
+            latest_transcript_scroll_target_for_items(&user_only),
+            TranscriptScrollTarget::Entry(0)
+        );
+
+        let user_with_tools = [
+            DisplayTranscriptItem::Message {
+                role: "user".to_string(),
+                text: "Inspect files".to_string(),
+            },
+            DisplayTranscriptItem::ToolGroup {
+                tools: vec![client::ToolCallSummary {
+                    name: "read_file".to_string(),
+                    state: Some("completed".to_string()),
+                }],
+            },
+        ];
+        assert_eq!(
+            latest_transcript_scroll_target_for_items(&user_with_tools),
+            TranscriptScrollTarget::Entry(0)
+        );
+
+        let first_response = [
+            user_with_tools[0].clone(),
+            user_with_tools[1].clone(),
+            DisplayTranscriptItem::Message {
+                role: "assistant".to_string(),
+                text: "Here is my response.".to_string(),
+            },
+        ];
+        assert_eq!(
+            latest_transcript_scroll_target_for_items(&first_response),
+            TranscriptScrollTarget::Entry(2)
+        );
+
+        let follow_up_user = [
+            first_response[0].clone(),
+            first_response[2].clone(),
+            DisplayTranscriptItem::Message {
+                role: "user".to_string(),
+                text: "Follow up question".to_string(),
+            },
+        ];
+        assert_eq!(
+            latest_transcript_scroll_target_for_items(&follow_up_user),
+            TranscriptScrollTarget::Entry(2)
+        );
+
+        let second_response = [
+            follow_up_user[0].clone(),
+            follow_up_user[1].clone(),
+            follow_up_user[2].clone(),
+            DisplayTranscriptItem::ToolGroup {
+                tools: vec![client::ToolCallSummary {
+                    name: "run_command".to_string(),
+                    state: Some("completed".to_string()),
+                }],
+            },
+            DisplayTranscriptItem::Message {
+                role: "assistant".to_string(),
+                text: "Second detailed response.".to_string(),
+            },
+        ];
+        assert_eq!(
+            latest_transcript_scroll_target_for_items(&second_response),
+            TranscriptScrollTarget::Entry(4)
+        );
+
+        let agent_error = [
+            DisplayTranscriptItem::Message {
+                role: "user".to_string(),
+                text: "Run check".to_string(),
+            },
+            DisplayTranscriptItem::Error {
+                text: "Command failed".to_string(),
+            },
+        ];
+        assert_eq!(
+            latest_transcript_scroll_target_for_items(&agent_error),
+            TranscriptScrollTarget::Entry(1)
+        );
+    }
+
+    #[gpui::test]
+    async fn panel_keeps_scroll_at_top_of_latest_agent_response_on_new_chat_arrival_and_updates(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        fn long_markdown_response(prefix: &str, paragraphs: usize) -> String {
+            (1..=paragraphs)
+                .map(|index| {
+                    format!(
+                        "{prefix} paragraph {index}: detailed explanation of step {index} with enough text to overflow vertically."
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        }
+
+        let mut transcripts = HashMap::default();
+        transcripts.insert(
+            "chat-1".to_string(),
+            OrcaTranscript {
+                orca_session_id: "chat-1".to_string(),
+                kind: OrcaAgentKind::Chat,
+                agent: "antigravity".to_string(),
+                source: Some("chat".to_string()),
+                state: Some(OrcaAgentState::Working),
+                limited: false,
+                entries: vec![
+                    TranscriptEntry::Message {
+                        role: "user".to_string(),
+                        text: long_markdown_response("First prompt", 8),
+                    },
+                    TranscriptEntry::Tool {
+                        name: "read_file".to_string(),
+                        state: Some("completed".to_string()),
+                    },
+                    TranscriptEntry::Message {
+                        role: "assistant".to_string(),
+                        text: long_markdown_response("Initial response", 25),
+                    },
+                ],
+            },
+        );
+
+        let (transport, shared_state) = MockOrcaTransport::new(MockState {
+            sessions: vec![OrcaAgentSession {
+                orca_session_id: "chat-1".to_string(),
+                kind: OrcaAgentKind::Chat,
+                agent: "antigravity".to_string(),
+                state: OrcaAgentState::Working,
+                worktree_id: None,
+                workspace: Some("szed".to_string()),
+                repo: Some("zed".to_string()),
+                host_id: Some("local".to_string()),
+                pane_key: None,
+                title: Some("Scroll Behavior".to_string()),
+                last_assistant_message: None,
+                updated_at_ms: Some(5000),
+            }],
+            transcripts,
+            sent_messages: Vec::new(),
+            fail_next_send: None,
+            installed_agents: vec![OrcaInstalledAgent {
+                id: "claude".to_string(),
+                name: "Claude".to_string(),
+                is_default: true,
+            }],
+            launched_chats: Vec::new(),
+        });
+
+        let (panel, cx) = cx.add_window_view(|window, cx| {
+            OrcaPanel::new_with_transport(
+                WeakEntity::new_invalid(),
+                Arc::new(transport),
+                window,
+                cx,
+            )
+        });
+        cx.simulate_resize(gpui::size(px(560.), px(340.)));
+
+        let assert_aligned_to_top_of_entry =
+            |panel: &Entity<OrcaPanel>,
+             cx: &mut gpui::VisualTestContext,
+             entry_index: usize,
+             label: &str| {
+                panel.read_with(cx, |panel, _| {
+                    let child_index = panel
+                        .transcript_child_index(TranscriptScrollTarget::Entry(entry_index))
+                        .expect("target entry should be rendered");
+                    let handle = &panel.transcript_scroll_handle;
+                    let max_offset = handle.max_offset().y;
+                    let offset_y = handle.offset().y;
+                    let viewport_top = handle.bounds().top();
+                    let item_bounds = handle
+                        .bounds_for_item(child_index)
+                        .expect("target entry should have layout bounds");
+                    assert!(
+                        max_offset > px(80.),
+                        "{label}: expected vertical overflow, got max_offset={max_offset:?}"
+                    );
+                    let expected_y = (viewport_top - item_bounds.top()).clamp(-max_offset, px(0.));
+                    assert!(
+                        (offset_y - expected_y).abs() <= px(2.),
+                        "{label}: expected scroll offset {expected_y:?} (top of item {child_index}), got {offset_y:?} (max_offset={max_offset:?})"
+                    );
+                    assert!(
+                        offset_y > -max_offset + px(40.),
+                        "{label}: should stay at top of response instead of jumping to bottom (offset_y={offset_y:?}, max_offset={max_offset:?})"
+                    );
+                });
+            };
+
+        // 1. Initial load aligns to the top of the latest agent response, not its bottom.
+        panel.update_in(cx, |panel, window, cx| {
+            panel.refresh_all(window, cx);
+        });
+        cx.run_until_parked();
+        assert_aligned_to_top_of_entry(&panel, cx, 2, "initial load");
+
+        let max_offset_before_stream =
+            panel.read_with(cx, |panel, _| panel.transcript_scroll_handle.max_offset().y);
+
+        // 2. Streaming updates to the same agent response keep scroll pinned to its top.
+        {
+            let mut guard = shared_state.lock();
+            let transcript = guard.transcripts.get_mut("chat-1").unwrap();
+            transcript.entries[2] = TranscriptEntry::Message {
+                role: "assistant".to_string(),
+                text: long_markdown_response("Initial response", 50),
+            };
+        }
+        panel.update_in(cx, |panel, window, cx| {
+            panel.refresh_selected_transcript(false, window, cx);
+        });
+        cx.run_until_parked();
+
+        let max_offset_after_stream =
+            panel.read_with(cx, |panel, _| panel.transcript_scroll_handle.max_offset().y);
+        assert!(
+            max_offset_after_stream > max_offset_before_stream + px(100.),
+            "streaming update should increase transcript height"
+        );
+        assert_aligned_to_top_of_entry(&panel, cx, 2, "after streaming update");
+
+        // 3. Hiding tool groups keeps scroll aligned to the top of the latest agent response.
+        panel.update_in(cx, |panel, _window, cx| {
+            let keep_target = panel
+                .transcript_scroll_anchor
+                .filter(|_| panel.is_anchored_to_current_target());
+            panel.show_tools = false;
+            if let Some(target) = keep_target {
+                panel.scroll_to_transcript_target(target);
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_aligned_to_top_of_entry(&panel, cx, 2, "after hiding tools");
+
+        // 4. Manual user scroll into the response is respected on subsequent updates to that response.
+        let manual_offset = panel.update_in(cx, |panel, _window, cx| {
+            let max_offset = panel.transcript_scroll_handle.max_offset().y;
+            let scrolled_y = -max_offset;
+            panel
+                .transcript_scroll_handle
+                .set_offset(gpui::point(px(0.), scrolled_y));
+            cx.notify();
+            scrolled_y
+        });
+        cx.run_until_parked();
+
+        {
+            let mut guard = shared_state.lock();
+            let transcript = guard.transcripts.get_mut("chat-1").unwrap();
+            transcript.entries[2] = TranscriptEntry::Message {
+                role: "assistant".to_string(),
+                text: long_markdown_response("Initial response", 60),
+            };
+        }
+        panel.update_in(cx, |panel, window, cx| {
+            panel.refresh_selected_transcript(false, window, cx);
+        });
+        cx.run_until_parked();
+
+        panel.read_with(cx, |panel, _| {
+            let current_y = panel.transcript_scroll_handle.offset().y;
+            assert!(
+                (current_y - manual_offset).abs() <= px(2.),
+                "manual scroll position should be preserved when same response updates: expected {manual_offset:?}, got {current_y:?}"
+            );
+        });
+
+        // 5. When the user is near the bottom and a new agent response arrives (starting short and
+        //    then growing taller while streaming), scroll rises to and stays at the top of the new response.
+        panel.update_in(cx, |panel, _window, cx| {
+            let max_offset = panel.transcript_scroll_handle.max_offset().y;
+            panel
+                .transcript_scroll_handle
+                .set_offset(gpui::point(px(0.), -max_offset));
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        {
+            let mut guard = shared_state.lock();
+            let transcript = guard.transcripts.get_mut("chat-1").unwrap();
+            transcript.entries.push(TranscriptEntry::Message {
+                role: "user".to_string(),
+                text: "Now explain part two.".to_string(),
+            });
+            transcript.entries.push(TranscriptEntry::Message {
+                role: "assistant".to_string(),
+                text: "Second response starting…".to_string(),
+            });
+        }
+        panel.update_in(cx, |panel, window, cx| {
+            panel.refresh_selected_transcript(false, window, cx);
+        });
+        cx.run_until_parked();
+
+        {
+            let mut guard = shared_state.lock();
+            let transcript = guard.transcripts.get_mut("chat-1").unwrap();
+            transcript.entries[4] = TranscriptEntry::Message {
+                role: "assistant".to_string(),
+                text: long_markdown_response("Second response", 30),
+            };
+        }
+        panel.update_in(cx, |panel, window, cx| {
+            panel.refresh_selected_transcript(false, window, cx);
+        });
+        cx.run_until_parked();
+        assert_aligned_to_top_of_entry(&panel, cx, 4, "new agent response arrival after growth");
+
+        // 6. Launching a new chat resets scroll to the top, and when the first agent response arrives and updates,
+        //    scroll stays at the top of that new agent response rather than jumping to the bottom.
+        panel.update_in(cx, |panel, window, cx| {
+            panel.ensure_installed_agents_loaded(window, cx);
+        });
+        cx.run_until_parked();
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.new_chat_prompt_editor.update(cx, |editor, cx| {
+                editor.set_text("Explain social tipping dynamics.", window, cx);
+            });
+            panel.launch_new_chat(window, cx);
+        });
+        cx.run_until_parked();
+
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(
+                panel.selected_session_id.as_deref(),
+                Some("launched-chat-1")
+            );
+            assert_eq!(panel.transcript_scroll_handle.offset().y, px(0.));
+        });
+
+        {
+            let mut guard = shared_state.lock();
+            let transcript = guard.transcripts.get_mut("launched-chat-1").unwrap();
+            transcript.entries.push(TranscriptEntry::Message {
+                role: "assistant".to_string(),
+                text: long_markdown_response("New chat answer", 30),
+            });
+        }
+        panel.update_in(cx, |panel, window, cx| {
+            panel.refresh_selected_transcript(false, window, cx);
+        });
+        cx.run_until_parked();
+        assert_aligned_to_top_of_entry(&panel, cx, 1, "new chat first agent response");
+
+        {
+            let mut guard = shared_state.lock();
+            let transcript = guard.transcripts.get_mut("launched-chat-1").unwrap();
+            transcript.entries[1] = TranscriptEntry::Message {
+                role: "assistant".to_string(),
+                text: long_markdown_response("New chat answer", 55),
+            };
+        }
+        panel.update_in(cx, |panel, window, cx| {
+            panel.refresh_selected_transcript(false, window, cx);
+        });
+        cx.run_until_parked();
+        assert_aligned_to_top_of_entry(&panel, cx, 1, "new chat streaming response update");
     }
 }
