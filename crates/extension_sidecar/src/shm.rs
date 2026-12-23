@@ -5,6 +5,7 @@ use anyhow::{Context as _, Result, ensure};
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use tempfile::{Builder, NamedTempFile};
 
 /// Maximum allowed byte size for a single decoded tile payload (64 MiB).
@@ -70,6 +71,15 @@ impl ShmTileWriter {
     /// Returns the number of live backing segment files currently owned by this writer.
     pub fn segment_count(&self) -> usize {
         self.segments.len()
+    }
+
+    /// Returns `true` if `path` matches one of the live backing segment files currently
+    /// retained by this writer.
+    pub fn is_segment_live(&self, path: &str) -> bool {
+        let target = Path::new(path);
+        self.segments
+            .iter()
+            .any(|segment| segment.path() == target)
     }
 
     /// Writes `rgba` pixel data for a `width x height` tile and returns a
@@ -187,15 +197,22 @@ pub fn read_shm_tile(path: impl AsRef<Path>, offset: usize, len: usize) -> Resul
     Ok(buffer)
 }
 
+fn allowed_shm_dirs() -> &'static [PathBuf] {
+    static ALLOWED_DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    ALLOWED_DIRS.get_or_init(|| {
+        let mut allowed_dirs = Vec::with_capacity(2);
+        if let Ok(temp_dir) = std::fs::canonicalize(std::env::temp_dir()) {
+            allowed_dirs.push(temp_dir);
+        }
+        if let Ok(dev_shm) = std::fs::canonicalize(Path::new("/dev/shm")) {
+            allowed_dirs.push(dev_shm);
+        }
+        allowed_dirs
+    })
+}
+
 fn is_allowed_shm_path(canonical_path: &Path) -> bool {
-    let mut allowed_dirs = Vec::with_capacity(2);
-    if let Ok(temp_dir) = std::fs::canonicalize(std::env::temp_dir()) {
-        allowed_dirs.push(temp_dir);
-    }
-    if let Ok(dev_shm) = std::fs::canonicalize(Path::new("/dev/shm")) {
-        allowed_dirs.push(dev_shm);
-    }
-    allowed_dirs
+    allowed_shm_dirs()
         .iter()
         .any(|dir| canonical_path.starts_with(dir))
 }
@@ -346,8 +363,16 @@ mod tests {
         );
         for retained in &paths[2..] {
             assert!(retained.exists(), "retained segment should still exist");
+            assert!(
+                writer.is_segment_live(retained.to_str().unwrap()),
+                "retained segment should report live"
+            );
             assert_eq!(read_shm_tile(retained, 0, 8).unwrap(), rgba);
         }
+        assert!(
+            !writer.is_segment_live(paths[0].to_str().unwrap()),
+            "evicted segment should not report live"
+        );
     }
 
     #[test]
