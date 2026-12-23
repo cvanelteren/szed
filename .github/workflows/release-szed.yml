@@ -357,9 +357,32 @@ jobs:
           body: |
             `szed` (Scientific Zed) is an experimental fork of Zed for scientific computing and academic writing. It tracks upstream `zed/main` and prototypes a generic GPUI custom-view extension system. The goal is upstream adoption in main Zed.
 
-            ## Highlights
+            ## What is new in szed-v0.4.0
+
+            ### Native GPUI SVG viewer
+
+            - `.svg` files open in a native GPUI preview pane by default (`svg_preview.open_svg_files_in_preview`).
+            - The viewer supports HiDPI zoom, drag pan, and live reload when the file changes on disk.
+            - You can switch backgrounds between checkerboard, light, and dark (`Ctrl+Shift+B` or `Cmd+Shift+B`).
+            - You can toggle the raw XML source (`Ctrl+Shift+V` or `Cmd+Shift+V`) or open it in a split pane (`Ctrl+K V` or `Cmd+K V`).
+            - Zoom shortcuts match the image viewer (`Ctrl+=`, `Ctrl+-`, `Ctrl+0`, `Ctrl+1`, and `Ctrl+Shift+0` on Linux and Windows, with `Cmd` on macOS).
+
+            ### Faster PDF viewer
+
+            - `zed_pdf_sidecar` loads `libpdfium` or `libpoppler-glib` with `libcairo` in-process on Unix when installed, and falls back to `poppler-utils` CLI tools.
+            - The sidecar adds an LRU tile cache and async render cancellation to skip stale work during fast scrolling or zoom.
+            - `extension_views` virtualizes PDF pages, adds a multi-DPI LRU tile cache, and debounces GPU-scaled zoom.
+
+            ### Orca Chats dock panel
+
+            - You can add or send editor selections and excerpts directly to the active Orca chat from the context menu or the quick action bar.
+            - Keymaps trigger the same actions (`Ctrl+Alt+>` and `Ctrl+Alt+Shift+Enter` on Linux, `Cmd+Ctrl+>` and `Cmd+Ctrl+Shift+Enter` on macOS, `Ctrl+Alt+Shift+.` and `Ctrl+Alt+Shift+Enter` on Windows).
+            - The transcript view keeps the scroll position at the top of the latest agent response so you can read long replies from the start.
+
+            ## Core capabilities
 
             - Native GPUI PDF viewer, LaTeX SyncTeX, and Typst live preview (`typst watch`) built on `extension_views` and `extension_sidecar`.
+            - Native GPUI SVG viewer (`svg_preview`) with HiDPI zoom, drag pan, background cycling, live reload, and XML source toggle.
             - Jupyter notebook editor with lossless save, cell-type switcher, command-mode shortcuts, and a live Notebook Variable Explorer drawer.
             - Native Orca Chats dock panel (`Ctrl+Alt+O`) to browse local Orca sessions, read Markdown transcripts, attach active files, start new chats, and send replies.
 
@@ -373,9 +396,9 @@ jobs:
             | :---: | :---: |
             | ![Jupyter notebook](https://raw.githubusercontent.com/cvanelteren/szed/main/assets/szed/notebook.png) | ![Notebook Variable Explorer](https://raw.githubusercontent.com/cvanelteren/szed/main/assets/szed/notebook-variable-explorer.png) |
 
-            ### Orca Chats dock panel
-
-            ![Orca Chats dock panel in szed](https://raw.githubusercontent.com/cvanelteren/szed/main/assets/szed/orca-panel.png)
+            | Orca Chats dock panel | Start a new Orca chat |
+            | :---: | :---: |
+            | ![Orca Chats dock panel in szed](https://raw.githubusercontent.com/cvanelteren/szed/main/assets/szed/orca-panel.png) | ![New Orca Chat bar in szed](https://raw.githubusercontent.com/cvanelteren/szed/main/assets/szed/orca-panel-new-chat.png) |
 
             ## Available packages
 
@@ -400,7 +423,7 @@ jobs:
 
             ## Runtime dependencies
 
-            - Install `poppler-utils` (`pdftoppm`, `pdfinfo`, `pdftotext`) for the PDF viewer.
+            - Install `libpdfium`, `libpoppler-glib` with `libcairo`, or `poppler-utils` (`pdftoppm`, `pdfinfo`, `pdftotext`) for the PDF viewer.
             - Install `synctex` (from TeX Live) or `texlab` for LaTeX SyncTeX.
             - Install `typst` (and optionally `tinymist`) for Typst live preview.
             - Set `LOCAL_NOTEBOOK_DEV=1` before you start `szed` to use the experimental Jupyter notebook editor.
