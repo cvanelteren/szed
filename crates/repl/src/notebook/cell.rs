@@ -721,6 +721,14 @@ struct PendingStreamChunk {
     text: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputLayout {
+    #[default]
+    Below,
+    Right,
+    Left,
+}
+
 pub struct CodeCell {
     id: CellId,
     metadata: CellMetadata,
@@ -738,6 +746,7 @@ pub struct CodeCell {
     _stream_flush_task: Task<()>,
     selected: bool,
     cell_position: Option<CellPosition>,
+    output_layout: OutputLayout,
     _language_task: Task<()>,
     _reparse_task: Task<()>,
     execution_start_time: Option<Instant>,
@@ -833,6 +842,7 @@ impl CodeCell {
             _stream_flush_task: Task::ready(()),
             selected: false,
             cell_position: None,
+            output_layout: OutputLayout::Below,
             execution_start_time: None,
             execution_duration: None,
             is_executing: false,
@@ -855,6 +865,15 @@ impl CodeCell {
 
     pub fn editor(&self) -> &Entity<editor::Editor> {
         &self.editor
+    }
+
+    pub fn set_output_layout(&mut self, layout: OutputLayout) -> &mut Self {
+        self.output_layout = layout;
+        self
+    }
+
+    pub fn output_layout(&self) -> OutputLayout {
+        self.output_layout
     }
 
     pub fn current_source(&self, cx: &App) -> String {
@@ -1610,252 +1629,253 @@ impl Render for CodeCell {
             || self.execution_duration.is_some()
             || self.is_executing;
 
-        v_flex()
-            .size_full()
-            // TODO: Move base cell render into trait impl so we don't have to repeat this
-            .children(self.cell_position_spacer(true, window, cx))
-            // Editor portion
-            .child(
-                h_flex()
-                    .w_full()
-                    .pr_6()
-                    .rounded_xs()
-                    .items_start()
-                    .gap(DynamicSpacing::Base08.rems(cx))
-                    .bg(self.selected_bg_color(window, cx))
-                    .child(self.gutter(window, cx))
-                    .child(
-                        div().py_1p5().w_full().child(
-                            div()
-                                .relative()
-                                .flex()
-                                .size_full()
-                                .flex_1()
-                                .py_3()
-                                .px_5()
-                                .rounded_lg()
-                                .border_1()
-                                .border_color(cx.theme().colors().border)
-                                .bg(cx.theme().colors().editor_background)
-                                .child(div().w_full().child(self.editor.clone()))
-                                // lang badge in top-right corner
-                                .when_some(language_name, |this, name| {
+        let selected_bg = self.selected_bg_color(window, cx);
+        let editor_card = div().py_1p5().w_full().child(
+            div()
+                .relative()
+                .flex()
+                .size_full()
+                .flex_1()
+                .py_3()
+                .px_5()
+                .rounded_lg()
+                .border_1()
+                .border_color(cx.theme().colors().border)
+                .bg(cx.theme().colors().editor_background)
+                .child(div().w_full().child(self.editor.clone()))
+                // lang badge in top-right corner
+                .when_some(language_name, |this, name| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .top_1()
+                            .right_2()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .bg(cx.theme().colors().element_background.opacity(0.7))
+                            .text_xs()
+                            .text_color(cx.theme().colors().text_muted)
+                            .child(name),
+                    )
+                }),
+        );
+
+        let output_card = show_output_area.then(|| {
+            let execution_time_label = self.execution_duration.map(Self::format_duration);
+            let is_executing = self.is_executing;
+            let cell_id_str = self.id.to_string();
+            div().py_1p5().w_full().child(
+                v_flex()
+                    .size_full()
+                    .flex_1()
+                    .py_3()
+                    .px_5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    // execution status/time at the TOP
+                    .when(is_executing || execution_time_label.is_some(), |this| {
+                        let time_element = if is_executing {
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    Icon::new(IconName::ArrowCircle)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Warning)
+                                        .with_rotate_animation(2)
+                                        .into_any_element(),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().colors().text_muted)
+                                        .child("Running..."),
+                                )
+                                .into_any_element()
+                        } else if let Some(duration_text) = execution_time_label.clone() {
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    Icon::new(IconName::Check)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Success),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().colors().text_muted)
+                                        .child(duration_text),
+                                )
+                                .into_any_element()
+                        } else {
+                            div().into_any_element()
+                        };
+                        this.child(div().mb_2().child(time_element))
+                    })
+                    .when(outputs_collapsed, |this| {
+                        let output_count = self.outputs.len().max(self.raw_outputs.len());
+                        this.child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Label::new(format!(
+                                        "{output_count} output{} collapsed",
+                                        if output_count == 1 { "" } else { "s" }
+                                    ))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                                )
+                                .child(
+                                    Button::new(
+                                        (ElementId::from(cell_id_str.clone()), "expand-outputs"),
+                                        "Expand",
+                                    )
+                                    .style(ButtonStyle::Subtle)
+                                    .label_size(LabelSize::XSmall)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_outputs_collapsed(cx);
+                                    })),
+                                ),
+                        )
+                    })
+                    .when(!outputs_collapsed, |this| {
+                        this.child(
+                            v_flex()
+                                .id((ElementId::from(cell_id_str.clone()), "output-scroll"))
+                                .w_full()
+                                .gap_2()
+                                .when_some(output_max_width, |div, max_width| {
+                                    div.max_w(max_width).overflow_x_scroll()
+                                })
+                                .when_some(output_max_height, |div, max_height| {
+                                    div.max_h(max_height).overflow_y_scroll()
+                                })
+                                .children(self.outputs.iter().take(shown_outputs).map(|output| {
+                                    div().children(output.content(window, cx))
+                                }))
+                                .when(hidden_outputs > 0, |this| {
                                     this.child(
-                                        div()
-                                            .absolute()
-                                            .top_1()
-                                            .right_2()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_md()
-                                            .bg(cx.theme().colors().element_background.opacity(0.7))
-                                            .text_xs()
-                                            .text_color(cx.theme().colors().text_muted)
-                                            .child(name),
+                                        h_flex()
+                                            .gap_2()
+                                            .pt_1()
+                                            .items_center()
+                                            .child(
+                                                Label::new(format!(
+                                                    "Showing {shown_outputs} of {total_outputs} outputs"
+                                                ))
+                                                .size(LabelSize::XSmall)
+                                                .color(Color::Muted),
+                                            )
+                                            .child(
+                                                Button::new(
+                                                    (
+                                                        ElementId::from(cell_id_str.clone()),
+                                                        "cell-show-more-outputs",
+                                                    ),
+                                                    format!(
+                                                        "Show {} more",
+                                                        hidden_outputs.min(OUTPUT_PAGE_INCREMENT)
+                                                    ),
+                                                )
+                                                .style(ButtonStyle::Subtle)
+                                                .label_size(LabelSize::XSmall)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.visible_output_limit =
+                                                        this.visible_output_limit.saturating_add(
+                                                            OUTPUT_PAGE_INCREMENT,
+                                                        );
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                Button::new(
+                                                    (
+                                                        ElementId::from(cell_id_str.clone()),
+                                                        "cell-show-all-outputs",
+                                                    ),
+                                                    "Show all",
+                                                )
+                                                .style(ButtonStyle::Subtle)
+                                                .label_size(LabelSize::XSmall)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.visible_output_limit = this.outputs.len();
+                                                    cx.notify();
+                                                })),
+                                            ),
                                     )
                                 }),
-                        ),
-                    ),
+                        )
+                    })
+                    .children(pending_input_element),
             )
-            .when(show_output_area, |this| {
-                let execution_time_label = self.execution_duration.map(Self::format_duration);
-                let is_executing = self.is_executing;
-                let cell_id_str = self.id.to_string();
-                this.child(
+        });
+
+        let mut container = v_flex()
+            .size_full()
+            // TODO: Move base cell render into trait impl so we don't have to repeat this
+            .children(self.cell_position_spacer(true, window, cx));
+
+        container = match self.output_layout {
+            OutputLayout::Below => container
+                .child(
                     h_flex()
                         .w_full()
                         .pr_6()
                         .rounded_xs()
                         .items_start()
                         .gap(DynamicSpacing::Base08.rems(cx))
-                        .bg(self.selected_bg_color(window, cx))
-                        .child(self.gutter_output(window, cx))
-                        .child(
-                            div().py_1p5().w_full().child(
-                                v_flex()
-                                    .size_full()
-                                    .flex_1()
-                                    .py_3()
-                                    .px_5()
-                                    .rounded_lg()
-                                    .border_1()
-                                    .border_color(cx.theme().colors().border_variant)
-                                    // execution status/time at the TOP
-                                    .when(
-                                        is_executing || execution_time_label.is_some(),
-                                        |this| {
-                                            let time_element = if is_executing {
-                                                h_flex()
-                                                    .gap_1()
-                                                    .items_center()
-                                                    .child(
-                                                        Icon::new(IconName::ArrowCircle)
-                                                            .size(IconSize::XSmall)
-                                                            .color(Color::Warning)
-                                                            .with_rotate_animation(2)
-                                                            .into_any_element(),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(
-                                                                cx.theme().colors().text_muted,
-                                                            )
-                                                            .child("Running..."),
-                                                    )
-                                                    .into_any_element()
-                                            } else if let Some(duration_text) =
-                                                execution_time_label.clone()
-                                            {
-                                                h_flex()
-                                                    .gap_1()
-                                                    .items_center()
-                                                    .child(
-                                                        Icon::new(IconName::Check)
-                                                            .size(IconSize::XSmall)
-                                                            .color(Color::Success),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(
-                                                                cx.theme().colors().text_muted,
-                                                            )
-                                                            .child(duration_text),
-                                                    )
-                                                    .into_any_element()
-                                            } else {
-                                                div().into_any_element()
-                                            };
-                                            this.child(div().mb_2().child(time_element))
-                                        },
-                                    )
-                                    .when(outputs_collapsed, |this| {
-                                        let output_count =
-                                            self.outputs.len().max(self.raw_outputs.len());
-                                        this.child(
-                                            h_flex()
-                                                .gap_2()
-                                                .items_center()
-                                                .child(
-                                                    Label::new(format!(
-                                                        "{output_count} output{} collapsed",
-                                                        if output_count == 1 { "" } else { "s" }
-                                                    ))
-                                                    .size(LabelSize::Small)
-                                                    .color(Color::Muted),
-                                                )
-                                                .child(
-                                                    Button::new(
-                                                        (
-                                                            ElementId::from(cell_id_str.clone()),
-                                                            "expand-outputs",
-                                                        ),
-                                                        "Expand",
-                                                    )
-                                                    .style(ButtonStyle::Subtle)
-                                                    .label_size(LabelSize::XSmall)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.toggle_outputs_collapsed(cx);
-                                                    })),
-                                                ),
-                                        )
-                                    })
-                                    .when(!outputs_collapsed, |this| {
-                                        this.child(
-                                            v_flex()
-                                                .id((
-                                                    ElementId::from(cell_id_str.clone()),
-                                                    "output-scroll",
-                                                ))
-                                                .w_full()
-                                                .gap_2()
-                                                .when_some(output_max_width, |div, max_width| {
-                                                    div.max_w(max_width).overflow_x_scroll()
-                                                })
-                                                .when_some(output_max_height, |div, max_height| {
-                                                    div.max_h(max_height).overflow_y_scroll()
-                                                })
-                                                .children(
-                                                    self.outputs
-                                                        .iter()
-                                                        .take(shown_outputs)
-                                                        .map(|output| {
-                                                            div().children(
-                                                                output.content(window, cx),
-                                                            )
-                                                        }),
-                                                )
-                                                .when(hidden_outputs > 0, |this| {
-                                                    this.child(
-                                                        h_flex()
-                                                            .gap_2()
-                                                            .pt_1()
-                                                            .items_center()
-                                                            .child(
-                                                                Label::new(format!(
-                                                                    "Showing {shown_outputs} of {total_outputs} outputs"
-                                                                ))
-                                                                .size(LabelSize::XSmall)
-                                                                .color(Color::Muted),
-                                                            )
-                                                            .child(
-                                                                Button::new(
-                                                                    (
-                                                                        ElementId::from(
-                                                                            cell_id_str.clone(),
-                                                                        ),
-                                                                        "cell-show-more-outputs",
-                                                                    ),
-                                                                    format!(
-                                                                        "Show {} more",
-                                                                        hidden_outputs.min(
-                                                                            OUTPUT_PAGE_INCREMENT
-                                                                        )
-                                                                    ),
-                                                                )
-                                                                .style(ButtonStyle::Subtle)
-                                                                .label_size(LabelSize::XSmall)
-                                                                .on_click(cx.listener(
-                                                                    |this, _, _, cx| {
-                                                                        this.visible_output_limit =
-                                                                            this.visible_output_limit
-                                                                                .saturating_add(
-                                                                                    OUTPUT_PAGE_INCREMENT,
-                                                                                );
-                                                                        cx.notify();
-                                                                    },
-                                                                )),
-                                                            )
-                                                            .child(
-                                                                Button::new(
-                                                                    (
-                                                                        ElementId::from(
-                                                                            cell_id_str.clone(),
-                                                                        ),
-                                                                        "cell-show-all-outputs",
-                                                                    ),
-                                                                    "Show all",
-                                                                )
-                                                                .style(ButtonStyle::Subtle)
-                                                                .label_size(LabelSize::XSmall)
-                                                                .on_click(cx.listener(
-                                                                    |this, _, _, cx| {
-                                                                        this.visible_output_limit =
-                                                                            this.outputs.len();
-                                                                        cx.notify();
-                                                                    },
-                                                                )),
-                                                            ),
-                                                    )
-                                                }),
-                                        )
-                                    })
-                                    .children(pending_input_element),
-                            ),
-                        ),
+                        .bg(selected_bg)
+                        .child(self.gutter(window, cx))
+                        .child(editor_card),
                 )
-            })
+                .when_some(output_card, |this, output_card| {
+                    this.child(
+                        h_flex()
+                            .w_full()
+                            .pr_6()
+                            .rounded_xs()
+                            .items_start()
+                            .gap(DynamicSpacing::Base08.rems(cx))
+                            .bg(selected_bg)
+                            .child(self.gutter_output(window, cx))
+                            .child(output_card),
+                    )
+                }),
+            OutputLayout::Right => container.child(
+                h_flex()
+                    .w_full()
+                    .pr_6()
+                    .rounded_xs()
+                    .items_start()
+                    .gap(DynamicSpacing::Base08.rems(cx))
+                    .bg(selected_bg)
+                    .child(self.gutter(window, cx))
+                    .child(div().flex_1().min_w_0().child(editor_card))
+                    .when_some(output_card, |row, output_card| {
+                        row.child(div().flex_1().min_w_0().child(output_card))
+                    }),
+            ),
+            OutputLayout::Left => container.child(
+                h_flex()
+                    .w_full()
+                    .pr_6()
+                    .rounded_xs()
+                    .items_start()
+                    .gap(DynamicSpacing::Base08.rems(cx))
+                    .bg(selected_bg)
+                    .child(self.gutter(window, cx))
+                    .when_some(output_card, |row, output_card| {
+                        row.child(div().flex_1().min_w_0().child(output_card))
+                    })
+                    .child(div().flex_1().min_w_0().child(editor_card)),
+            ),
+        };
+
+        container
             // TODO: Move base cell render into trait impl so we don't have to repeat this
             .children(self.cell_position_spacer(false, window, cx))
     }

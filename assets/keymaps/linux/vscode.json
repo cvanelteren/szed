@@ -28,7 +28,7 @@
     },
   },
   {
-    "context": "!AcpThread > Editor && mode == full",
+    "context": "!AcpThread && !NotebookEditor > Editor && mode == full",
     "use_key_equivalents": true,
     "bindings": {
       "ctrl-enter": "editor::NewlineBelow", // Insert Line Below

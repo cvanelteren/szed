@@ -17,7 +17,10 @@ use language::{Language, LanguageRegistry};
 use log;
 use project::{DirectoryLister, Project, ProjectEntryId, ProjectPath};
 use settings::Settings as _;
-use ui::{CommonAnimationExt, ContextMenu, DropdownMenu, DropdownStyle, KeyBinding, Tooltip, prelude::*};
+use ui::{
+    CommonAnimationExt, ContextMenu, DropdownMenu, DropdownStyle, KeyBinding, PopoverMenu, Tooltip,
+    prelude::*,
+};
 use util::ResultExt as _;
 use util::rel_path::RelPath;
 use workspace::item::{ItemEvent, SaveOptions, TabContentParams};
@@ -25,9 +28,9 @@ use workspace::searchable::SearchableItemHandle;
 use workspace::{Item, ItemHandle, OpenOptions, Pane, ProjectItem, ToolbarItemLocation, Workspace};
 
 use super::{
-    Cell, CellEvent, CellPosition, MarkdownCellEvent, RefreshVariables, RenderableCell,
-    ToggleVariableExplorer, VariableDetailResponse, VariableExplorer, VariableExplorerEvent,
-    VariableListPayload, inspector_for_language, parse_inspection_response,
+    Cell, CellEvent, CellPosition, MarkdownCellEvent, OutputLayout, RefreshVariables,
+    RenderableCell, ToggleVariableExplorer, VariableDetailResponse, VariableExplorer,
+    VariableExplorerEvent, VariableListPayload, inspector_for_language, parse_inspection_response,
 };
 
 use nbformat::v4::CellId;
@@ -57,6 +60,18 @@ use zed_actions::notebook::{
     NewNotebook, NotebookMoveDown, NotebookMoveUp, OpenNotebook, PasteCellBelow, RestartKernel,
     Run, RunAll, RunAllAbove, RunAllBelow, RunAndAdvance,
 };
+
+actions!(
+    notebook,
+    [
+        /// Place cell outputs below each code cell.
+        SetOutputBelow,
+        /// Place cell outputs to the right of each code cell.
+        SetOutputRight,
+        /// Place cell outputs to the left of each code cell.
+        SetOutputLeft,
+    ]
+);
 
 /// Whether the notebook is in command mode (navigating cells) or edit mode (editing a cell).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -222,6 +237,7 @@ pub struct NotebookEditor {
     remote_id: Option<ViewId>,
     cell_list: ListState,
     notebook_mode: NotebookMode,
+    output_layout: OutputLayout,
     selected_cell_index: usize,
     cell_order: Vec<CellId>,
     original_cell_order: Vec<CellId>,
@@ -322,6 +338,7 @@ impl NotebookEditor {
             remote_id: None,
             cell_list,
             notebook_mode: NotebookMode::Command,
+            output_layout: OutputLayout::Below,
             selected_cell_index: 0,
             cell_order: cell_order.clone(),
             original_cell_order: cell_order.clone(),
@@ -963,6 +980,28 @@ impl NotebookEditor {
         } else {
             self.execution_requests.insert(msg_id, cell_id.clone());
         }
+    }
+
+    fn set_output_layout(&mut self, layout: OutputLayout, cx: &mut Context<Self>) {
+        if self.output_layout == layout {
+            return;
+        }
+        self.output_layout = layout;
+        for cell in self.cell_map.values() {
+            if let Cell::Code(code_cell) = cell {
+                code_cell.update(cx, |cell, cx| {
+                    cell.set_output_layout(layout);
+                    cx.notify();
+                });
+            }
+        }
+        let count = self.cell_order.len();
+        self.cell_list.reset(count);
+        if count > 0 {
+            self.cell_list
+                .scroll_to_reveal_item(self.selected_cell_index.min(count - 1));
+        }
+        cx.notify();
     }
 
     fn get_selected_cell(&self) -> Option<&Cell> {
@@ -1908,10 +1947,103 @@ impl NotebookEditor {
                 v_flex()
                     .gap(DynamicSpacing::Base08.rems(cx))
                     .items_center()
-                    .child(
-                        Self::render_notebook_control("more-menu", IconName::Ellipsis, window, cx)
-                            .tooltip(move |window, cx| (Tooltip::text("More options"))(window, cx)),
-                    )
+                    .child({
+                        let current_layout = self.output_layout;
+                        let view_for_menu = cx.entity().downgrade();
+                        let focus_handle = self.focus_handle.clone();
+                        PopoverMenu::new("notebook-more-menu")
+                            .trigger_with_tooltip(
+                                Self::render_notebook_control(
+                                    "more-menu",
+                                    IconName::Ellipsis,
+                                    window,
+                                    cx,
+                                ),
+                                Tooltip::text("More options"),
+                            )
+                            .menu(move |window, cx| {
+                                let view_below = view_for_menu.clone();
+                                let view_right = view_for_menu.clone();
+                                let view_left = view_for_menu.clone();
+                                let view_kernel = view_for_menu.clone();
+                                let menu_focus_handle = focus_handle.clone();
+                                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                                    menu.context(menu_focus_handle.clone())
+                                        .header("Output Position")
+                                        .toggleable_entry(
+                                            "Output Below Cell",
+                                            current_layout == OutputLayout::Below,
+                                            IconPosition::Start,
+                                            Some(Box::new(SetOutputBelow)),
+                                            move |_window, cx| {
+                                                if let Some(view) = view_below.upgrade() {
+                                                    view.update(cx, |this, cx| {
+                                                        this.set_output_layout(
+                                                            OutputLayout::Below,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            },
+                                        )
+                                        .toggleable_entry(
+                                            "Output to the Right",
+                                            current_layout == OutputLayout::Right,
+                                            IconPosition::Start,
+                                            Some(Box::new(SetOutputRight)),
+                                            move |_window, cx| {
+                                                if let Some(view) = view_right.upgrade() {
+                                                    view.update(cx, |this, cx| {
+                                                        this.set_output_layout(
+                                                            OutputLayout::Right,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            },
+                                        )
+                                        .toggleable_entry(
+                                            "Output to the Left",
+                                            current_layout == OutputLayout::Left,
+                                            IconPosition::Start,
+                                            Some(Box::new(SetOutputLeft)),
+                                            move |_window, cx| {
+                                                if let Some(view) = view_left.upgrade() {
+                                                    view.update(cx, |this, cx| {
+                                                        this.set_output_layout(
+                                                            OutputLayout::Left,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            },
+                                        )
+                                        .separator()
+                                        .action("Run Cell", Box::new(Run))
+                                        .action("Run and Advance", Box::new(RunAndAdvance))
+                                        .action("Run All Cells", Box::new(RunAll))
+                                        .action("Run All Above", Box::new(RunAllAbove))
+                                        .action("Run All Below", Box::new(RunAllBelow))
+                                        .separator()
+                                        .action("Clear Cell Output", Box::new(ClearCellOutput))
+                                        .action("Clear All Outputs", Box::new(ClearOutputs))
+                                        .action(
+                                            "Toggle Variable Explorer",
+                                            Box::new(ToggleVariableExplorer),
+                                        )
+                                        .separator()
+                                        .entry("Select Kernel…", None, move |window, cx| {
+                                            if let Some(view) = view_kernel.upgrade() {
+                                                view.update(cx, |this, cx| {
+                                                    this.kernel_picker_handle.toggle(window, cx);
+                                                });
+                                            }
+                                        })
+                                        .action("Restart Kernel", Box::new(RestartKernel))
+                                        .action("Interrupt Kernel", Box::new(InterruptKernel))
+                                }))
+                            })
+                    })
                     .child(Self::button_group(window, cx).child({
                         let kernel_status = self.kernel.status();
                         let (icon, icon_color) = match &kernel_status {
@@ -2221,9 +2353,11 @@ impl NotebookEditor {
 
         match cell {
             Cell::Code(cell) => {
+                let output_layout = self.output_layout;
                 cell.update(cx, |cell, _cx| {
                     cell.set_selected(is_selected)
-                        .set_cell_position(cell_position);
+                        .set_cell_position(cell_position)
+                        .set_output_layout(output_layout);
                 });
                 cell.clone().into_any_element()
             }
@@ -2428,6 +2562,15 @@ impl Render for NotebookEditor {
             }))
             .on_action(cx.listener(|this, action, window, cx| {
                 this.handle_refresh_variables(action, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SetOutputBelow, _window, cx| {
+                this.set_output_layout(OutputLayout::Below, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SetOutputRight, _window, cx| {
+                this.set_output_layout(OutputLayout::Right, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SetOutputLeft, _window, cx| {
+                this.set_output_layout(OutputLayout::Left, cx);
             }))
             .child(
                 h_flex()
