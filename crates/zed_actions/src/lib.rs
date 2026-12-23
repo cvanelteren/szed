@@ -947,6 +947,8 @@ pub mod notebook {
     actions!(
         notebook,
         [
+            /// Creates a new Jupyter notebook (.ipynb).
+            NewNotebook,
             /// Opens a Jupyter notebook file.
             OpenNotebook,
             /// Runs all cells in the notebook.

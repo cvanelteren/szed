@@ -192,25 +192,77 @@ impl RemoteRunningKernel {
                 }
             });
 
-            let receiving_task = cx.spawn({
-                let session = session.clone();
+            let (incoming_tx, mut incoming_rx) =
+                futures::channel::mpsc::channel::<JupyterMessage>(256);
 
-                async move |cx| {
+            let io_receiving_task = cx.background_spawn({
+                let mut incoming_tx = incoming_tx;
+                async move {
                     while let Some(message) = r.next().await {
                         match message {
                             Ok(message) => {
-                                session
-                                    .update_in(cx, |session, window, cx| {
-                                        session.route(&message, window, cx);
-                                    })
-                                    .ok();
+                                if incoming_tx.send(message).await.is_err() {
+                                    break;
+                                }
                             }
                             Err(e) => {
                                 log::error!("Error receiving message: {:?}", e);
                             }
                         }
                     }
-                    Ok(())
+                    anyhow::Ok(())
+                }
+            });
+
+            let receiving_task = cx.spawn({
+                let session = session.clone();
+
+                async move |cx| {
+                    const MAX_BATCH_MESSAGES: usize = 64;
+                    while let Some(first) = incoming_rx.next().await {
+                        let mut batch = Vec::with_capacity(8);
+                        batch.push(first);
+                        while batch.len() < MAX_BATCH_MESSAGES {
+                            match incoming_rx.try_recv() {
+                                Ok(message) => batch.push(message),
+                                Err(_) => break,
+                            }
+                        }
+
+                        let mut coalesced: Vec<JupyterMessage> = Vec::with_capacity(batch.len());
+                        for message in batch {
+                            match coalesced.last_mut() {
+                                Some(prev)
+                                    if crate::kernels::can_coalesce_stream_messages(
+                                        prev, &message,
+                                    ) =>
+                                {
+                                    if let (
+                                        jupyter_protocol::JupyterMessageContent::StreamContent(
+                                            prev_stream,
+                                        ),
+                                        jupyter_protocol::JupyterMessageContent::StreamContent(
+                                            curr_stream,
+                                        ),
+                                    ) = (&mut prev.content, message.content)
+                                    {
+                                        prev_stream.text.push_str(&curr_stream.text);
+                                    }
+                                }
+                                _ => coalesced.push(message),
+                            }
+                        }
+
+                        let update_res = session.update_in(cx, |session, window, cx| {
+                            for message in coalesced {
+                                session.route(&message, window, cx);
+                            }
+                        });
+                        if update_res.is_err() {
+                            break;
+                        }
+                    }
+                    io_receiving_task.await
                 }
             });
 

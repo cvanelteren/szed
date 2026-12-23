@@ -21,28 +21,139 @@ use settings::Settings as _;
 use terminal::{Terminal, TerminalBuilder, terminal_settings::TerminalSettings};
 use terminal_view::terminal_element::TerminalElement;
 use theme_settings::ThemeSettings;
-use ui::{IntoElement, prelude::*};
+use ui::{Button, ButtonStyle, IntoElement, Label, LabelSize, h_flex, prelude::*, v_flex};
 use util::paths::PathStyle;
 
 use crate::outputs::OutputContent;
 use crate::repl_settings::ReplSettings;
 
-/// The `TerminalOutput` struct handles the parsing and rendering of text input,
-/// simulating a basic terminal environment within REPL output.
-///
-/// `TerminalOutput` is designed to handle various types of text-based output, including:
-///
-/// * stdout (standard output)
-/// * stderr (standard error)
-/// * text/plain content
-/// * error tracebacks
-///
-/// It uses Zed's terminal emulator backend to process and render text,
-/// supporting ANSI escape sequences for text formatting and colors.
-///
+pub(crate) const DEFAULT_NOTEBOOK_DISPLAY_LINES: usize = 250;
+pub(crate) const DEFAULT_NOTEBOOK_DISPLAY_BYTES: usize = 64 * 1024;
+const NOTEBOOK_EXPAND_LINES_STEP: usize = 500;
+const NOTEBOOK_EXPAND_BYTES_STEP: usize = 128 * 1024;
+pub(crate) const MAX_RETAINED_STREAM_BYTES: usize = 2 * 1024 * 1024;
+
+struct BoundedTextState {
+    raw_text: String,
+    dropped_bytes: usize,
+    display_line_limit: usize,
+    display_byte_limit: usize,
+    rendered_bytes: usize,
+    rendered_lines: usize,
+    is_truncated: bool,
+    show_all: bool,
+}
+
+impl BoundedTextState {
+    fn new() -> Self {
+        Self {
+            raw_text: String::new(),
+            dropped_bytes: 0,
+            display_line_limit: DEFAULT_NOTEBOOK_DISPLAY_LINES,
+            display_byte_limit: DEFAULT_NOTEBOOK_DISPLAY_BYTES,
+            rendered_bytes: 0,
+            rendered_lines: 0,
+            is_truncated: false,
+            show_all: false,
+        }
+    }
+
+    fn append_raw(&mut self, text: &str) {
+        self.raw_text.push_str(text);
+        if self.raw_text.len() > MAX_RETAINED_STREAM_BYTES {
+            // Preserve the first 25% (head) and last 75% (tail) so both early context
+            // and latest progress remain available without unbounded RAM growth.
+            let head_keep = MAX_RETAINED_STREAM_BYTES / 4;
+            let tail_keep = MAX_RETAINED_STREAM_BYTES - head_keep;
+            let mut head_end = head_keep.min(self.raw_text.len());
+            while head_end > 0 && !self.raw_text.is_char_boundary(head_end) {
+                head_end -= 1;
+            }
+            let mut tail_start = self.raw_text.len().saturating_sub(tail_keep);
+            while tail_start < self.raw_text.len() && !self.raw_text.is_char_boundary(tail_start) {
+                tail_start += 1;
+            }
+            if tail_start > head_end {
+                let omitted = tail_start - head_end;
+                self.dropped_bytes = self.dropped_bytes.saturating_add(omitted);
+                let mut compacted = String::with_capacity(MAX_RETAINED_STREAM_BYTES + 64);
+                compacted.push_str(&self.raw_text[..head_end]);
+                compacted.push_str("\n... [earlier output omitted to cap memory] ...\n");
+                compacted.push_str(&self.raw_text[tail_start..]);
+                self.raw_text = compacted;
+            }
+        }
+    }
+
+    fn build_display_slice(&self) -> (String, bool) {
+        if self.show_all {
+            return (self.raw_text.clone(), self.dropped_bytes > 0);
+        }
+
+        let total_lines = self.raw_text.lines().count();
+        if total_lines <= self.display_line_limit && self.raw_text.len() <= self.display_byte_limit
+        {
+            return (self.raw_text.clone(), self.dropped_bytes > 0);
+        }
+
+        // Show head + tail lines so both start and final result/error are visible.
+        let head_lines = self.display_line_limit / 2;
+        let tail_lines = self.display_line_limit.saturating_sub(head_lines);
+        let lines: Vec<&str> = self.raw_text.lines().collect();
+
+        let mut preview = String::with_capacity(self.display_byte_limit.min(self.raw_text.len()));
+        if lines.len() > self.display_line_limit {
+            for line in lines.iter().take(head_lines) {
+                if preview.len() + line.len() + 1 > self.display_byte_limit / 2 {
+                    break;
+                }
+                preview.push_str(line);
+                preview.push('\n');
+            }
+            let omitted_lines = lines.len().saturating_sub(head_lines + tail_lines);
+            preview.push_str(&format!(
+                "\x1b[2m... [{omitted_lines} lines omitted] ...\x1b[0m\n"
+            ));
+            let tail_budget = self.display_byte_limit.saturating_sub(preview.len());
+            let mut tail_collected = Vec::new();
+            let mut used = 0usize;
+            for line in lines.iter().rev().take(tail_lines) {
+                if used + line.len() + 1 > tail_budget {
+                    break;
+                }
+                used += line.len() + 1;
+                tail_collected.push(*line);
+            }
+            for line in tail_collected.into_iter().rev() {
+                preview.push_str(line);
+                preview.push('\n');
+            }
+        } else {
+            // Single/few very long lines exceeding byte budget
+            let half = self.display_byte_limit / 2;
+            let mut head_end = half.min(self.raw_text.len());
+            while head_end > 0 && !self.raw_text.is_char_boundary(head_end) {
+                head_end -= 1;
+            }
+            let mut tail_start = self.raw_text.len().saturating_sub(half);
+            while tail_start < self.raw_text.len() && !self.raw_text.is_char_boundary(tail_start) {
+                tail_start += 1;
+            }
+            preview.push_str(&self.raw_text[..head_end]);
+            preview.push_str("\n\x1b[2m... [output truncated] ...\x1b[0m\n");
+            if tail_start > head_end {
+                preview.push_str(&self.raw_text[tail_start..]);
+            }
+        }
+
+        (preview, true)
+    }
+}
+
 pub struct TerminalOutput {
     full_buffer: Option<Entity<Buffer>>,
     terminal: Entity<Terminal>,
+    bounded: Option<BoundedTextState>,
 }
 
 /// Returns the default text style for the terminal output.
@@ -148,6 +259,82 @@ impl TerminalOutput {
         Self {
             terminal: cx.new(|cx| terminal_builder.subscribe(cx)),
             full_buffer: None,
+            bounded: None,
+        }
+    }
+
+    /// Creates a bounded `TerminalOutput` suited for notebook cells so huge
+    /// outputs are truncated inline with an expandable preview and capped RAM.
+    pub fn new_bounded(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut output = Self::new(window, cx);
+        output.bounded = Some(BoundedTextState::new());
+        output
+    }
+
+    pub fn from_bounded(text: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut output = Self::new_bounded(window, cx);
+        output.append_text(text, cx);
+        output
+    }
+
+    #[cfg(test)]
+    pub fn is_truncated(&self) -> bool {
+        self.bounded.as_ref().is_some_and(|state| state.is_truncated)
+    }
+
+    fn rebuild_bounded_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.bounded.as_mut() else {
+            return;
+        };
+        let (preview, truncated) = state.build_display_slice();
+        state.is_truncated = truncated;
+        state.rendered_bytes = preview.len();
+        state.rendered_lines = preview.lines().count();
+
+        let terminal_bounds = terminal_size(window, cx);
+        let background_executor = cx.background_executor().clone();
+        let terminal_builder = TerminalBuilder::new_display_only_with_bounds(
+            TerminalSettings::get_global(cx).cursor_shape,
+            TerminalSettings::get_global(cx).alternate_scroll,
+            None,
+            0,
+            &background_executor,
+            PathStyle::local(),
+            terminal_bounds,
+        );
+        let terminal = cx.new(|cx| terminal_builder.subscribe(cx));
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output(preview.as_bytes(), cx);
+        });
+        self.terminal = terminal;
+        cx.notify();
+    }
+
+    pub fn show_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(state) = self.bounded.as_mut() {
+            state.display_line_limit = state
+                .display_line_limit
+                .saturating_add(NOTEBOOK_EXPAND_LINES_STEP);
+            state.display_byte_limit = state
+                .display_byte_limit
+                .saturating_add(NOTEBOOK_EXPAND_BYTES_STEP);
+            self.rebuild_bounded_terminal(window, cx);
+        }
+    }
+
+    pub fn show_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(state) = self.bounded.as_mut() {
+            state.show_all = true;
+            self.rebuild_bounded_terminal(window, cx);
+        }
+    }
+
+    pub fn collapse_to_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(state) = self.bounded.as_mut() {
+            state.show_all = false;
+            state.display_line_limit = DEFAULT_NOTEBOOK_DISPLAY_LINES;
+            state.display_byte_limit = DEFAULT_NOTEBOOK_DISPLAY_BYTES;
+            self.rebuild_bounded_terminal(window, cx);
         }
     }
 
@@ -196,9 +383,45 @@ impl TerminalOutput {
     ///
     /// * `text` - A string slice containing the text to be appended.
     pub fn append_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.terminal.update(cx, |terminal, cx| {
-            terminal.write_output(text.as_bytes(), cx);
-        });
+        if let Some(state) = self.bounded.as_mut() {
+            state.append_raw(text);
+            let incoming_lines = text.bytes().filter(|&b| b == b'\n').count();
+            let would_exceed = !state.show_all
+                && (state.is_truncated
+                    || state.rendered_bytes.saturating_add(text.len()) > state.display_byte_limit
+                    || state.rendered_lines.saturating_add(incoming_lines)
+                        > state.display_line_limit);
+
+            if !would_exceed {
+                state.rendered_bytes = state.rendered_bytes.saturating_add(text.len());
+                state.rendered_lines = state.rendered_lines.saturating_add(incoming_lines);
+                self.terminal.update(cx, |terminal, cx| {
+                    terminal.write_output(text.as_bytes(), cx);
+                });
+            } else if !state.is_truncated {
+                state.is_truncated = true;
+                // Write a single truncation indicator into the terminal instead of flooding Alacritty.
+                let remaining_budget = state
+                    .display_byte_limit
+                    .saturating_sub(state.rendered_bytes);
+                let mut prefix_end = remaining_budget.min(text.len());
+                while prefix_end > 0 && !text.is_char_boundary(prefix_end) {
+                    prefix_end -= 1;
+                }
+                let prefix = &text[..prefix_end];
+                self.terminal.update(cx, |terminal, cx| {
+                    if !prefix.is_empty() {
+                        terminal.write_output(prefix.as_bytes(), cx);
+                    }
+                    terminal.write_output(b"\n\x1b[2m... [output truncated] ...\x1b[0m\n", cx);
+                });
+                state.rendered_bytes = state.display_byte_limit;
+            }
+        } else {
+            self.terminal.update(cx, |terminal, cx| {
+                terminal.write_output(text.as_bytes(), cx);
+            });
+        }
 
         // This will keep the buffer up to date, though with some terminal codes it won't be perfect
         if let Some(buffer) = self.full_buffer.as_ref() {
@@ -209,6 +432,9 @@ impl TerminalOutput {
     }
 
     pub fn full_text(&self, cx: &App) -> String {
+        if let Some(state) = &self.bounded {
+            return state.raw_text.clone();
+        }
         Self::sanitize_terminal_text(self.terminal.read(cx).get_content())
     }
 
@@ -349,6 +575,28 @@ mod tests {
 
         assert_eq!(text, expected);
     }
+
+    #[gpui::test]
+    fn test_bounded_terminal_output_truncates_large_streams(cx: &mut TestAppContext) {
+        let cx = init_test(cx);
+        cx.update(|window, cx| {
+            let output = cx.new(|cx| TerminalOutput::new_bounded(window, cx));
+            output.update(cx, |output, cx| {
+                for i in 0..400 {
+                    output.append_text(&format!("line-{i:04}\n"), cx);
+                }
+                assert!(
+                    output.is_truncated(),
+                    "400-line notebook output should be truncated inline"
+                );
+                let full = output.full_text(cx);
+                assert!(full.contains("line-0000"));
+                assert!(full.contains("line-0399"));
+                output.show_all(window, cx);
+                assert!(!output.is_truncated());
+            });
+        });
+    }
 }
 
 impl Render for TerminalOutput {
@@ -387,7 +635,7 @@ impl Render for TerminalOutput {
             .map(|advance| advance.width)
             .unwrap_or(Pixels::ZERO);
 
-        canvas(
+        let terminal_canvas = canvas(
             // prepaint
             move |_bounds, _, _| {},
             // paint
@@ -431,8 +679,78 @@ impl Render for TerminalOutput {
             },
         )
         // We must set the height explicitly for the editor block to size itself correctly
-        .h(height)
-        .into_any_element()
+        .h(height);
+
+        let truncation_footer = self.bounded.as_ref().and_then(|state| {
+            let total_lines = state.raw_text.lines().count();
+            let total_bytes = state.raw_text.len().saturating_add(state.dropped_bytes);
+            if !state.is_truncated && !state.show_all {
+                return None;
+            }
+            let size_label = if total_bytes < 1024 {
+                format!("{total_bytes} B")
+            } else if total_bytes < 1024 * 1024 {
+                format!("{:.1} KB", total_bytes as f64 / 1024.0)
+            } else {
+                format!("{:.1} MB", total_bytes as f64 / (1024.0 * 1024.0))
+            };
+            let is_truncated = state.is_truncated;
+            let show_all = state.show_all;
+
+            Some(
+                h_flex()
+                    .gap_2()
+                    .pt_1()
+                    .items_center()
+                    .child(
+                        Label::new(if is_truncated {
+                            format!("Output truncated ({total_lines} lines · {size_label})")
+                        } else {
+                            format!("Showing full output ({total_lines} lines · {size_label})")
+                        })
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                    )
+                    .when(is_truncated && !show_all, |this| {
+                        this.child(
+                            Button::new("terminal-show-more", "Show More")
+                                .style(ButtonStyle::Subtle)
+                                .label_size(LabelSize::XSmall)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.show_more(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("terminal-show-all", "Show All")
+                                .style(ButtonStyle::Subtle)
+                                .label_size(LabelSize::XSmall)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.show_all(window, cx);
+                                })),
+                        )
+                    })
+                    .when(show_all, |this| {
+                        this.child(
+                            Button::new("terminal-collapse", "Collapse")
+                                .style(ButtonStyle::Subtle)
+                                .label_size(LabelSize::XSmall)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.collapse_to_default(window, cx);
+                                })),
+                        )
+                    }),
+            )
+        });
+
+        if let Some(footer) = truncation_footer {
+            v_flex()
+                .w_full()
+                .child(terminal_canvas)
+                .child(footer)
+                .into_any_element()
+        } else {
+            terminal_canvas.into_any_element()
+        }
     }
 }
 
