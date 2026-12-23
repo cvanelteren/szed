@@ -357,7 +357,19 @@ jobs:
           body: |
             `szed` (Scientific Zed) is an experimental fork of Zed for scientific computing and academic writing. It tracks upstream `zed/main` and prototypes a generic GPUI custom-view extension system. The goal is upstream adoption in main Zed.
 
-            ## What is new in szed-v0.4.0
+            ## What is new in szed-v0.5.0
+
+            ### VS Code-grade Jupyter notebook support
+
+            - `image/svg+xml` outputs render on a background thread using GPUI's native SVG renderer.
+            - `text/latex` outputs and Markdown math (`$...$` and `$$...$$`) render as Unicode math with a toggle for raw LaTeX source.
+            - HTML outputs and Plotly, Bokeh, Plotato, and Vega-Lite specs show inline visual previews when available and open standalone HTML previews.
+            - Base64 images decode on a background thread and respect HiDPI PNG sizing metadata.
+            - Large plain-text outputs and tables paginate inline with expandable previews to keep memory usage bounded.
+            - Code cells support interactive kernel `stdin` prompts, batched async streaming, and collapsible outputs.
+            - You can create a new `.ipynb` file from the File menu or the project panel (`New Jupyter Notebook`).
+            - The notebook More options menu lets you place cell outputs below, to the right, or to the left of each cell.
+            - `Ctrl+Enter` now runs notebook cells cleanly when you use the Linux VS Code keymap.
 
             ### Native GPUI SVG viewer
 
@@ -378,12 +390,13 @@ jobs:
             - You can add or send editor selections and excerpts directly to the active Orca chat from the context menu or the quick action bar.
             - Keymaps trigger the same actions (`Ctrl+Alt+>` and `Ctrl+Alt+Shift+Enter` on Linux, `Cmd+Ctrl+>` and `Cmd+Ctrl+Shift+Enter` on macOS, `Ctrl+Alt+Shift+.` and `Ctrl+Alt+Shift+Enter` on Windows).
             - The transcript view keeps the scroll position at the top of the latest agent response so you can read long replies from the start.
+            - Composer `Enter` and `Shift+Enter` bindings now target `OrcaPanelComposer > Editor`.
 
             ## Core capabilities
 
             - Native GPUI PDF viewer, LaTeX SyncTeX, and Typst live preview (`typst watch`) built on `extension_views` and `extension_sidecar`.
             - Native GPUI SVG viewer (`svg_preview`) with HiDPI zoom, drag pan, background cycling, live reload, and XML source toggle.
-            - Jupyter notebook editor with lossless save, cell-type switcher, command-mode shortcuts, and a live Notebook Variable Explorer drawer.
+            - Jupyter notebook editor with rich outputs, interactive `stdin`, side-by-side output layouts, lossless save, command-mode shortcuts, and a live Notebook Variable Explorer drawer.
             - Native Orca Chats dock panel (`Ctrl+Alt+O`) to browse local Orca sessions, read Markdown transcripts, attach active files, start new chats, and send replies.
 
             ## Feature screenshots
