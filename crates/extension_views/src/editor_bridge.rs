@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use collections::HashMap;
@@ -270,14 +271,14 @@ fn register_workspace(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let bridge_state = Arc::new(Mutex::new(WorkspaceBridgeState {
+    let bridge_state = Rc::new(Mutex::new(WorkspaceBridgeState {
         pool: CommandSidecarPool::default(),
         active_editor_subscription: None,
     }));
 
     // Register ForwardSync action.
     {
-        let bridge_state = Arc::clone(&bridge_state);
+        let bridge_state = Rc::clone(&bridge_state);
         workspace.register_action(move |workspace, _: &ForwardSync, window, cx| {
             handle_forward_sync(workspace, &bridge_state, window, cx);
         });
@@ -285,7 +286,7 @@ fn register_workspace(
 
     // Register OpenExtensionPreview action.
     {
-        let bridge_state = Arc::clone(&bridge_state);
+        let bridge_state = Rc::clone(&bridge_state);
         workspace.register_action(move |workspace, _: &OpenExtensionPreview, window, cx| {
             handle_open_preview(workspace, &bridge_state, window, cx);
         });
@@ -293,7 +294,7 @@ fn register_workspace(
 
     // Register ToggleAutoSync action.
     {
-        let bridge_state = Arc::clone(&bridge_state);
+        let bridge_state = Rc::clone(&bridge_state);
         workspace.register_action(move |workspace, _: &ToggleAutoSync, window, cx| {
             handle_toggle_auto_sync(workspace, &bridge_state, window, cx);
         });
@@ -301,7 +302,7 @@ fn register_workspace(
 
     // Observe ActiveItemChanged to attach editor save/cursor listeners.
     let workspace_entity = cx.entity();
-    let bridge_state_for_obs = Arc::clone(&bridge_state);
+    let bridge_state_for_obs = Rc::clone(&bridge_state);
     cx.subscribe_in(
         &workspace_entity,
         window,
@@ -318,7 +319,7 @@ fn register_workspace(
                 return;
             };
 
-            let bridge_state_for_editor = Arc::clone(&bridge_state_for_obs);
+            let bridge_state_for_editor = Rc::clone(&bridge_state_for_obs);
             let sub = cx.subscribe_in(
                 &editor,
                 window,
@@ -364,7 +365,7 @@ fn register_workspace(
 fn dispatch_extension_command(
     cmd: &RegisteredExtensionCommand,
     params: serde_json::Value,
-    bridge_state: &Arc<Mutex<WorkspaceBridgeState>>,
+    bridge_state: &Rc<Mutex<WorkspaceBridgeState>>,
     workspace: WeakEntity<Workspace>,
     window: &mut Window,
     cx: &mut App,
@@ -479,7 +480,7 @@ fn find_matching_command(
 
 fn handle_forward_sync(
     workspace: &mut Workspace,
-    bridge_state: &Arc<Mutex<WorkspaceBridgeState>>,
+    bridge_state: &Rc<Mutex<WorkspaceBridgeState>>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
@@ -537,7 +538,7 @@ fn handle_forward_sync(
 
 fn handle_open_preview(
     workspace: &mut Workspace,
-    bridge_state: &Arc<Mutex<WorkspaceBridgeState>>,
+    bridge_state: &Rc<Mutex<WorkspaceBridgeState>>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
@@ -578,7 +579,7 @@ fn handle_open_preview(
 
 fn handle_toggle_auto_sync(
     workspace: &mut Workspace,
-    bridge_state: &Arc<Mutex<WorkspaceBridgeState>>,
+    bridge_state: &Rc<Mutex<WorkspaceBridgeState>>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
@@ -620,7 +621,7 @@ fn handle_toggle_auto_sync(
 #[allow(clippy::too_many_arguments)]
 fn dispatch_editor_event(
     workspace: &Workspace,
-    bridge_state: &Arc<Mutex<WorkspaceBridgeState>>,
+    bridge_state: &Rc<Mutex<WorkspaceBridgeState>>,
     kind: EditorEventKind,
     abs_path: PathBuf,
     line: u32,
