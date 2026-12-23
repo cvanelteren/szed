@@ -1767,7 +1767,7 @@
     },
   },
   {
-    "context": "OrcaPanelComposer",
+    "context": "OrcaPanelComposer > Editor",
     "bindings": {
       "enter": "orca_panel::SendMessage",
       "shift-enter": "editor::Newline",

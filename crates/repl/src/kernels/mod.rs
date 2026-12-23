@@ -23,10 +23,11 @@ use std::ffi::{OsStr, OsString};
 use std::time::Duration;
 
 use anyhow::Result;
-use futures::{FutureExt, StreamExt};
+use futures::{FutureExt, SinkExt as _, StreamExt};
 use gpui::{AppContext, AsyncWindowContext, Context};
 use jupyter_protocol::{
     ExecutionState, JupyterKernelspec, JupyterMessage, JupyterMessageContent, KernelInfoReply,
+    Stdio,
 };
 use jupyter_zmq_client::{
     ClientControlConnection, ClientIoPubConnection, ClientShellConnection, ClientStdinConnection,
@@ -107,15 +108,24 @@ pub fn start_kernel_tasks<S: KernelSession + 'static>(
 
     let (request_tx, mut request_rx) = futures::channel::mpsc::channel::<JupyterMessage>(100);
     let (stdin_tx, mut stdin_rx) = futures::channel::mpsc::channel::<JupyterMessage>(100);
+    let (incoming_tx, mut incoming_rx) =
+        futures::channel::mpsc::channel::<KernelIncomingEvent>(256);
 
-    let recv_task = cx.spawn({
-        let session = session.clone();
+    enum KernelIncomingEvent {
+        Message(JupyterMessage),
+        ParseWarning(String),
+    }
+
+    // Receive and deserialize ZMQ messages on a background thread so heavy output
+    // bursts never stall the GPUI UI thread, applying bounded-channel backpressure.
+    let io_recv_task = cx.background_spawn({
         let mut iopub = iopub_socket;
         let mut shell = shell_recv;
         let mut control = control_recv;
         let mut stdin = stdin_recv;
+        let mut incoming_tx = incoming_tx;
 
-        async move |cx| -> anyhow::Result<()> {
+        async move {
             loop {
                 let (channel, result) = futures::select! {
                     msg = iopub.read().fuse() => ("iopub", msg),
@@ -125,11 +135,13 @@ pub fn start_kernel_tasks<S: KernelSession + 'static>(
                 };
                 match result {
                     Ok(message) => {
-                        session
-                            .update_in(cx, |session, window, cx| {
-                                session.route(&message, window, cx);
-                            })
-                            .ok();
+                        if incoming_tx
+                            .send(KernelIncomingEvent::Message(message))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                     Err(
                         ref err @ (jupyter_zmq_client::RuntimeError::ParseError { .. }
@@ -137,12 +149,13 @@ pub fn start_kernel_tasks<S: KernelSession + 'static>(
                     ) => {
                         let error_detail = format!("Kernel issue on {channel} channel\n\n{err}");
                         log::warn!("kernel: {error_detail}");
-                        session
-                            .update_in(cx, |session, _window, cx| {
-                                session.kernel_errored(error_detail, cx);
-                                cx.notify();
-                            })
-                            .ok();
+                        if incoming_tx
+                            .send(KernelIncomingEvent::ParseWarning(error_detail))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                     Err(err) => {
                         log::warn!("kernel: error reading from {channel}: {err:?}");
@@ -150,6 +163,63 @@ pub fn start_kernel_tasks<S: KernelSession + 'static>(
                     }
                 }
             }
+            anyhow::Ok(())
+        }
+    });
+
+    let recv_task = cx.spawn({
+        let session = session.clone();
+        async move |cx| -> anyhow::Result<()> {
+            const MAX_BATCH_MESSAGES: usize = 64;
+            while let Some(first) = incoming_rx.next().await {
+                let mut batch = Vec::with_capacity(8);
+                batch.push(first);
+                while batch.len() < MAX_BATCH_MESSAGES {
+                    match incoming_rx.try_recv() {
+                        Ok(event) => batch.push(event),
+                        Err(_) => break,
+                    }
+                }
+
+                // Coalesce adjacent StreamContent messages for the same parent/stream
+                // before entering the GPUI foreground update.
+                let mut coalesced: Vec<KernelIncomingEvent> = Vec::with_capacity(batch.len());
+                for event in batch {
+                    match (coalesced.last_mut(), event) {
+                        (
+                            Some(KernelIncomingEvent::Message(prev)),
+                            KernelIncomingEvent::Message(curr),
+                        ) if can_coalesce_stream_messages(prev, &curr) => {
+                            if let (
+                                JupyterMessageContent::StreamContent(prev_stream),
+                                JupyterMessageContent::StreamContent(curr_stream),
+                            ) = (&mut prev.content, curr.content)
+                            {
+                                prev_stream.text.push_str(&curr_stream.text);
+                            }
+                        }
+                        (_, event) => coalesced.push(event),
+                    }
+                }
+
+                let update_res = session.update_in(cx, |session, window, cx| {
+                    for event in coalesced {
+                        match event {
+                            KernelIncomingEvent::Message(message) => {
+                                session.route(&message, window, cx);
+                            }
+                            KernelIncomingEvent::ParseWarning(error_detail) => {
+                                session.kernel_errored(error_detail, cx);
+                                cx.notify();
+                            }
+                        }
+                    }
+                });
+                if update_res.is_err() {
+                    break;
+                }
+            }
+            io_recv_task.await
         }
     });
 
@@ -203,6 +273,27 @@ pub fn start_kernel_tasks<S: KernelSession + 'static>(
     .detach();
 
     (request_tx, stdin_tx)
+}
+
+pub(crate) fn can_coalesce_stream_messages(
+    prev: &JupyterMessage,
+    curr: &JupyterMessage,
+) -> bool {
+    let same_parent = prev.parent_header.as_ref().map(|h| h.msg_id.as_str())
+        == curr.parent_header.as_ref().map(|h| h.msg_id.as_str());
+    if !same_parent {
+        return false;
+    }
+    matches!(
+        (&prev.content, &curr.content),
+        (
+            JupyterMessageContent::StreamContent(a),
+            JupyterMessageContent::StreamContent(b)
+        ) if matches!(
+            (&a.name, &b.name),
+            (Stdio::Stdout, Stdio::Stdout) | (Stdio::Stderr, Stdio::Stderr)
+        )
+    )
 }
 
 pub trait KernelSession: Sized {

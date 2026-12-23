@@ -6,7 +6,6 @@ use anyhow::{Context as _, Result};
 use client::proto::ViewId;
 use collections::HashMap;
 use editor::DisplayPoint;
-use feature_flags::{FeatureFlagAppExt as _, NotebookFeatureFlag};
 use futures::FutureExt;
 use futures::future::Shared;
 use gpui::{
@@ -16,17 +15,22 @@ use gpui::{
 use jupyter_protocol::JupyterKernelspec;
 use language::{Language, LanguageRegistry};
 use log;
-use project::{Project, ProjectEntryId, ProjectPath};
+use project::{DirectoryLister, Project, ProjectEntryId, ProjectPath};
 use settings::Settings as _;
-use ui::{CommonAnimationExt, ContextMenu, DropdownMenu, DropdownStyle, KeyBinding, Tooltip, prelude::*};
+use ui::{
+    CommonAnimationExt, ContextMenu, DropdownMenu, DropdownStyle, KeyBinding, PopoverMenu, Tooltip,
+    prelude::*,
+};
+use util::ResultExt as _;
+use util::rel_path::RelPath;
 use workspace::item::{ItemEvent, SaveOptions, TabContentParams};
 use workspace::searchable::SearchableItemHandle;
-use workspace::{Item, ItemHandle, Pane, ProjectItem, ToolbarItemLocation};
+use workspace::{Item, ItemHandle, OpenOptions, Pane, ProjectItem, ToolbarItemLocation, Workspace};
 
 use super::{
-    Cell, CellEvent, CellPosition, MarkdownCellEvent, RefreshVariables, RenderableCell,
-    ToggleVariableExplorer, VariableDetailResponse, VariableExplorer, VariableExplorerEvent,
-    VariableListPayload, inspector_for_language, parse_inspection_response,
+    Cell, CellEvent, CellPosition, MarkdownCellEvent, OutputLayout, RefreshVariables,
+    RenderableCell, ToggleVariableExplorer, VariableDetailResponse, VariableExplorer,
+    VariableExplorerEvent, VariableListPayload, inspector_for_language, parse_inspection_response,
 };
 
 use nbformat::v4::CellId;
@@ -43,7 +47,9 @@ use crate::kernels::{
 use crate::notebook::MovementDirection;
 use crate::repl_store::ReplStore;
 
-use jupyter_protocol::{ExecuteRequest, ExecutionState, JupyterMessage, JupyterMessageContent};
+use jupyter_protocol::{
+    ExecuteRequest, ExecutionState, InputReply, JupyterMessage, JupyterMessageContent, ReplyStatus,
+};
 use picker::Picker;
 use ui::PopoverMenuHandle;
 use zed_actions::editor::{MoveDown, MoveUp};
@@ -51,9 +57,21 @@ use zed_actions::notebook::{
     AddCodeBlock, AddCodeBlockAbove, AddMarkdownBlock, AddMarkdownBlockAbove, ClearCellOutput,
     ClearOutputs, ConvertToCode, ConvertToMarkdown, CopyCell, CutCell, DeleteCell,
     EnterCommandMode, EnterEditMode, InterruptKernel, MergeCellBelow, MoveCellDown, MoveCellUp,
-    NotebookMoveDown, NotebookMoveUp, OpenNotebook, PasteCellBelow, RestartKernel, Run, RunAll,
-    RunAllAbove, RunAllBelow, RunAndAdvance,
+    NewNotebook, NotebookMoveDown, NotebookMoveUp, OpenNotebook, PasteCellBelow, RestartKernel,
+    Run, RunAll, RunAllAbove, RunAllBelow, RunAndAdvance,
 };
+
+actions!(
+    notebook,
+    [
+        /// Place cell outputs below each code cell.
+        SetOutputBelow,
+        /// Place cell outputs to the right of each code cell.
+        SetOutputRight,
+        /// Place cell outputs to the left of each code cell.
+        SetOutputLeft,
+    ]
+);
 
 /// Whether the notebook is in command mode (navigating cells) or edit mode (editing a cell).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,21 +94,137 @@ pub(crate) const CONTROL_SIZE: f32 = 20.0;
 const NOTEBOOK_EXTENSION: &str = "ipynb";
 
 pub fn init(cx: &mut App) {
-    if cx.has_flag::<NotebookFeatureFlag>() || std::env::var("LOCAL_NOTEBOOK_DEV").is_ok() {
-        workspace::register_project_item::<NotebookEditor>(cx);
-    }
-
-    cx.observe_flag::<NotebookFeatureFlag, _>({
-        move |flag, cx| {
-            if *flag {
-                workspace::register_project_item::<NotebookEditor>(cx);
-            } else {
-                // todo: there is no way to unregister a project item, so if the feature flag
-                // gets turned off they need to restart Zed.
-            }
-        }
+    workspace::register_project_item::<NotebookEditor>(cx);
+    cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
+        workspace.register_action(new_jupyter_notebook);
     })
     .detach();
+}
+
+pub(crate) fn default_new_notebook_json() -> Result<String> {
+    let cell_id = Uuid::new_v4().to_string();
+    let notebook = serde_json::json!({
+        "cells": [
+            {
+                "cell_type": "code",
+                "execution_count": null,
+                "id": cell_id,
+                "metadata": {},
+                "outputs": [],
+                "source": []
+            }
+        ],
+        "metadata": {
+            "kernelspec": {
+                "display_name": "Python 3",
+                "language": "python",
+                "name": "python3"
+            },
+            "language_info": {
+                "name": "python"
+            }
+        },
+        "nbformat": 4,
+        "nbformat_minor": 5
+    });
+    serde_json::to_string_pretty(&notebook).context("Failed to serialize new notebook template")
+}
+
+fn next_available_notebook_path(
+    project: &Entity<Project>,
+    worktree_id: project::WorktreeId,
+    cx: &App,
+) -> ProjectPath {
+    let project_ref = project.read(cx);
+    for suffix in 0..10_000usize {
+        let filename = if suffix == 0 {
+            "untitled.ipynb".to_string()
+        } else {
+            format!("untitled-{suffix}.ipynb")
+        };
+        if let Ok(rel_path) = RelPath::from_unix_str(&filename) {
+            let candidate = ProjectPath {
+                worktree_id,
+                path: rel_path.into(),
+            };
+            if project_ref.entry_for_path(&candidate, cx).is_none() {
+                return candidate;
+            }
+        }
+    }
+    ProjectPath {
+        worktree_id,
+        path: RelPath::from_unix_str(&format!("untitled-{}.ipynb", Uuid::new_v4()))
+            .expect("uuid notebook path should be valid")
+            .into(),
+    }
+}
+
+pub fn new_jupyter_notebook(
+    workspace: &mut Workspace,
+    _: &NewNotebook,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let project = workspace.project().clone();
+    let target_worktree_id = project
+        .read(cx)
+        .visible_worktrees(cx)
+        .find(|worktree| !worktree.read(cx).is_single_file())
+        .map(|worktree| worktree.read(cx).id());
+
+    if let Some(worktree_id) = target_worktree_id {
+        let project_path = next_available_notebook_path(&project, worktree_id, cx);
+        cx.spawn_in(window, async move |workspace, cx| {
+            let content = default_new_notebook_json()?;
+            let _created = project
+                .update(cx, |project, cx| {
+                    project.create_entry(project_path.clone(), false, cx)
+                })
+                .await?;
+            let buffer = project
+                .update(cx, |project, cx| {
+                    project.open_buffer(project_path.clone(), cx)
+                })
+                .await?;
+            buffer.update(cx, |buffer, cx| buffer.set_text(content, cx));
+            project
+                .update(cx, |project, cx| project.save_buffer(buffer, cx))
+                .await?;
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.open_path(project_path, None, true, window, cx)
+                })?
+                .await?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    } else {
+        let fs = project.read(cx).fs().clone();
+        let lister = DirectoryLister::Local(project, fs.clone());
+        let prompt =
+            workspace.prompt_for_new_path(lister, Some("untitled.ipynb".to_string()), window, cx);
+        cx.spawn_in(window, async move |workspace, cx| {
+            let Ok(Some(mut paths)) = prompt.await else {
+                return anyhow::Ok(());
+            };
+            let Some(mut abs_path) = paths.pop() else {
+                return anyhow::Ok(());
+            };
+            if abs_path.extension().and_then(|ext| ext.to_str()) != Some(NOTEBOOK_EXTENSION) {
+                abs_path.set_extension(NOTEBOOK_EXTENSION);
+            }
+            let content = default_new_notebook_json()?;
+            fs.atomic_write(abs_path.clone(), content).await?;
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.open_abs_path(abs_path, OpenOptions::default(), window, cx)
+                })?
+                .await?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
 }
 
 pub struct NotebookEditor {
@@ -103,6 +237,7 @@ pub struct NotebookEditor {
     remote_id: Option<ViewId>,
     cell_list: ListState,
     notebook_mode: NotebookMode,
+    output_layout: OutputLayout,
     selected_cell_index: usize,
     cell_order: Vec<CellId>,
     original_cell_order: Vec<CellId>,
@@ -162,73 +297,7 @@ impl NotebookEditor {
             let cell_id = cell.id();
             cell_order.push(cell_id.clone());
             let cell_entity = Cell::load(&cell, &languages, notebook_language.clone(), window, cx);
-
-            match &cell_entity {
-                Cell::Code(code_cell) => {
-                    let cell_id_for_focus = cell_id.clone();
-                    cx.subscribe_in(code_cell, window, move |this, _cell, event, window, cx| {
-                        match event {
-                            CellEvent::Run(cell_id) => {
-                                this.execute_cell(cell_id.clone(), window, cx)
-                            }
-                            CellEvent::FocusedIn(_) => {
-                                this.select_cell_by_id(&cell_id_for_focus, cx)
-                            }
-                        }
-                    })
-                    .detach();
-
-                    let cell_id_for_editor = cell_id.clone();
-                    let editor = code_cell.read(cx).editor().clone();
-                    cx.subscribe(&editor, move |this, _editor, event, cx| match event {
-                        editor::EditorEvent::Focused => {
-                            this.select_cell_by_id(&cell_id_for_editor, cx);
-                        }
-                        editor::EditorEvent::BufferEdited => {
-                            this.save_generation = this.save_generation.wrapping_add(1);
-                        }
-                        _ => {}
-                    })
-                    .detach();
-                }
-                Cell::Markdown(markdown_cell) => {
-                    cx.subscribe(
-                        markdown_cell,
-                        move |_this, cell, event: &MarkdownCellEvent, cx| {
-                            match event {
-                                MarkdownCellEvent::FinishedEditing => {
-                                    cell.update(cx, |cell, cx| {
-                                        cell.reparse_markdown(cx);
-                                    });
-                                }
-                                MarkdownCellEvent::Run(_cell_id) => {
-                                    // run is handled separately by move_to_next_cell
-                                    // Just reparse here
-                                    cell.update(cx, |cell, cx| {
-                                        cell.reparse_markdown(cx);
-                                    });
-                                }
-                            }
-                        },
-                    )
-                    .detach();
-
-                    let cell_id_for_editor = cell_id.clone();
-                    let editor = markdown_cell.read(cx).editor().clone();
-                    cx.subscribe(&editor, move |this, _editor, event, cx| match event {
-                        editor::EditorEvent::Focused => {
-                            this.select_cell_by_id(&cell_id_for_editor, cx);
-                        }
-                        editor::EditorEvent::BufferEdited => {
-                            this.save_generation = this.save_generation.wrapping_add(1);
-                        }
-                        _ => {}
-                    })
-                    .detach();
-                }
-                Cell::Raw(_) => {}
-            }
-
+            Self::subscribe_cell(&cell_id, &cell_entity, window, cx);
             cell_map.insert(cell_id.clone(), cell_entity);
         }
 
@@ -269,6 +338,7 @@ impl NotebookEditor {
             remote_id: None,
             cell_list,
             notebook_mode: NotebookMode::Command,
+            output_layout: OutputLayout::Below,
             selected_cell_index: 0,
             cell_order: cell_order.clone(),
             original_cell_order: cell_order.clone(),
@@ -412,8 +482,12 @@ impl NotebookEditor {
         let save_generation = self.save_generation;
 
         cx.spawn(async move |this, cx| {
-            let json =
-                serde_json::to_string_pretty(&notebook).context("Failed to serialize notebook")?;
+            let json = cx
+                .background_spawn(async move {
+                    serde_json::to_string_pretty(&notebook)
+                        .context("Failed to serialize notebook")
+                })
+                .await?;
             let buffer = project
                 .update(cx, |project, cx| project.open_buffer(project_path, cx))
                 .await?;
@@ -610,6 +684,7 @@ impl NotebookEditor {
         }
 
         self.execution_requests.clear();
+        self.clear_all_pending_inputs(cx);
         self.reset_variable_explorer(cx);
 
         self.launch_kernel_with_spec(spec, window, cx);
@@ -622,12 +697,43 @@ impl NotebookEditor {
             }
 
             self.execution_requests.clear();
+            self.clear_all_pending_inputs(cx);
             self.reset_variable_explorer(cx);
             self.kernel = Kernel::Restarting;
             self.sync_variable_explorer_kernel_state(cx);
             cx.notify();
 
             self.launch_kernel_with_spec(spec, window, cx);
+        }
+    }
+
+    fn clear_all_pending_inputs(&self, cx: &mut Context<Self>) {
+        for cell in self.cell_map.values() {
+            if let Cell::Code(code_cell) = cell {
+                code_cell.update(cx, |cell, cx| {
+                    if cell.has_pending_input() {
+                        cell.clear_pending_input();
+                        cx.notify();
+                    }
+                });
+            }
+        }
+    }
+
+    fn send_stdin_reply(
+        &mut self,
+        value: String,
+        parent_message: &JupyterMessage,
+        _cx: &mut Context<Self>,
+    ) {
+        if let Kernel::RunningKernel(kernel) = &mut self.kernel {
+            let reply = InputReply {
+                value,
+                status: ReplyStatus::Ok,
+                error: None,
+            };
+            let message = reply.as_child_of(parent_message);
+            kernel.stdin_tx().try_send(message).log_err();
         }
     }
 
@@ -813,6 +919,7 @@ impl NotebookEditor {
             let interrupt_request = jupyter_protocol::InterruptRequest {};
             let message: JupyterMessage = interrupt_request.into();
             kernel.request_tx().try_send(message).ok();
+            self.clear_all_pending_inputs(cx);
             cx.notify();
         }
     }
@@ -831,6 +938,7 @@ impl NotebookEditor {
 
         let request = ExecuteRequest {
             code,
+            allow_stdin: true,
             ..Default::default()
         };
         let message: JupyterMessage = request.into();
@@ -872,6 +980,28 @@ impl NotebookEditor {
         } else {
             self.execution_requests.insert(msg_id, cell_id.clone());
         }
+    }
+
+    fn set_output_layout(&mut self, layout: OutputLayout, cx: &mut Context<Self>) {
+        if self.output_layout == layout {
+            return;
+        }
+        self.output_layout = layout;
+        for cell in self.cell_map.values() {
+            if let Cell::Code(code_cell) = cell {
+                code_cell.update(cx, |cell, cx| {
+                    cell.set_output_layout(layout);
+                    cx.notify();
+                });
+            }
+        }
+        let count = self.cell_order.len();
+        self.cell_list.reset(count);
+        if count > 0 {
+            self.cell_list
+                .scroll_to_reveal_item(self.selected_cell_index.min(count - 1));
+        }
+        cx.notify();
     }
 
     fn get_selected_cell(&self) -> Option<&Cell> {
@@ -1095,12 +1225,9 @@ impl NotebookEditor {
         }
     }
 
-    fn open_notebook(&mut self, _: &OpenNotebook, _window: &mut Window, _cx: &mut Context<Self>) {
-        println!("Open notebook triggered");
-    }
+    fn open_notebook(&mut self, _: &OpenNotebook, _window: &mut Window, _cx: &mut Context<Self>) {}
 
     fn move_cell_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        println!("Move cell up triggered");
         if self.selected_cell_index > 0 {
             self.cell_order
                 .swap(self.selected_cell_index, self.selected_cell_index - 1);
@@ -1111,7 +1238,6 @@ impl NotebookEditor {
     }
 
     fn move_cell_down(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        println!("Move cell down triggered");
         if !self.cell_order.is_empty() && self.selected_cell_index < self.cell_order.len() - 1 {
             self.cell_order
                 .swap(self.selected_cell_index, self.selected_cell_index + 1);
@@ -1153,6 +1279,10 @@ impl NotebookEditor {
                     move |this, _cell, event, window, cx| match event {
                         CellEvent::Run(cell_id) => this.execute_cell(cell_id.clone(), window, cx),
                         CellEvent::FocusedIn(_) => this.select_cell_by_id(&cell_id_for_focus, cx),
+                        CellEvent::InputReply {
+                            value,
+                            parent_message,
+                        } => this.send_stdin_reply(value.clone(), parent_message, cx),
                     },
                 )
                 .detach();
@@ -1817,10 +1947,103 @@ impl NotebookEditor {
                 v_flex()
                     .gap(DynamicSpacing::Base08.rems(cx))
                     .items_center()
-                    .child(
-                        Self::render_notebook_control("more-menu", IconName::Ellipsis, window, cx)
-                            .tooltip(move |window, cx| (Tooltip::text("More options"))(window, cx)),
-                    )
+                    .child({
+                        let current_layout = self.output_layout;
+                        let view_for_menu = cx.entity().downgrade();
+                        let focus_handle = self.focus_handle.clone();
+                        PopoverMenu::new("notebook-more-menu")
+                            .trigger_with_tooltip(
+                                Self::render_notebook_control(
+                                    "more-menu",
+                                    IconName::Ellipsis,
+                                    window,
+                                    cx,
+                                ),
+                                Tooltip::text("More options"),
+                            )
+                            .menu(move |window, cx| {
+                                let view_below = view_for_menu.clone();
+                                let view_right = view_for_menu.clone();
+                                let view_left = view_for_menu.clone();
+                                let view_kernel = view_for_menu.clone();
+                                let menu_focus_handle = focus_handle.clone();
+                                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                                    menu.context(menu_focus_handle.clone())
+                                        .header("Output Position")
+                                        .toggleable_entry(
+                                            "Output Below Cell",
+                                            current_layout == OutputLayout::Below,
+                                            IconPosition::Start,
+                                            Some(Box::new(SetOutputBelow)),
+                                            move |_window, cx| {
+                                                if let Some(view) = view_below.upgrade() {
+                                                    view.update(cx, |this, cx| {
+                                                        this.set_output_layout(
+                                                            OutputLayout::Below,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            },
+                                        )
+                                        .toggleable_entry(
+                                            "Output to the Right",
+                                            current_layout == OutputLayout::Right,
+                                            IconPosition::Start,
+                                            Some(Box::new(SetOutputRight)),
+                                            move |_window, cx| {
+                                                if let Some(view) = view_right.upgrade() {
+                                                    view.update(cx, |this, cx| {
+                                                        this.set_output_layout(
+                                                            OutputLayout::Right,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            },
+                                        )
+                                        .toggleable_entry(
+                                            "Output to the Left",
+                                            current_layout == OutputLayout::Left,
+                                            IconPosition::Start,
+                                            Some(Box::new(SetOutputLeft)),
+                                            move |_window, cx| {
+                                                if let Some(view) = view_left.upgrade() {
+                                                    view.update(cx, |this, cx| {
+                                                        this.set_output_layout(
+                                                            OutputLayout::Left,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            },
+                                        )
+                                        .separator()
+                                        .action("Run Cell", Box::new(Run))
+                                        .action("Run and Advance", Box::new(RunAndAdvance))
+                                        .action("Run All Cells", Box::new(RunAll))
+                                        .action("Run All Above", Box::new(RunAllAbove))
+                                        .action("Run All Below", Box::new(RunAllBelow))
+                                        .separator()
+                                        .action("Clear Cell Output", Box::new(ClearCellOutput))
+                                        .action("Clear All Outputs", Box::new(ClearOutputs))
+                                        .action(
+                                            "Toggle Variable Explorer",
+                                            Box::new(ToggleVariableExplorer),
+                                        )
+                                        .separator()
+                                        .entry("Select Kernel…", None, move |window, cx| {
+                                            if let Some(view) = view_kernel.upgrade() {
+                                                view.update(cx, |this, cx| {
+                                                    this.kernel_picker_handle.toggle(window, cx);
+                                                });
+                                            }
+                                        })
+                                        .action("Restart Kernel", Box::new(RestartKernel))
+                                        .action("Interrupt Kernel", Box::new(InterruptKernel))
+                                }))
+                            })
+                    })
                     .child(Self::button_group(window, cx).child({
                         let kernel_status = self.kernel.status();
                         let (icon, icon_color) = match &kernel_status {
@@ -2130,9 +2353,11 @@ impl NotebookEditor {
 
         match cell {
             Cell::Code(cell) => {
+                let output_layout = self.output_layout;
                 cell.update(cx, |cell, _cx| {
                     cell.set_selected(is_selected)
-                        .set_cell_position(cell_position);
+                        .set_cell_position(cell_position)
+                        .set_output_layout(output_layout);
                 });
                 cell.clone().into_any_element()
             }
@@ -2338,6 +2563,15 @@ impl Render for NotebookEditor {
             .on_action(cx.listener(|this, action, window, cx| {
                 this.handle_refresh_variables(action, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &SetOutputBelow, _window, cx| {
+                this.set_output_layout(OutputLayout::Below, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SetOutputRight, _window, cx| {
+                this.set_output_layout(OutputLayout::Right, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SetOutputLeft, _window, cx| {
+                this.set_output_layout(OutputLayout::Left, cx);
+            }))
             .child(
                 h_flex()
                     .flex_1()
@@ -2404,36 +2638,9 @@ impl project::ProjectItem for NotebookItem {
                     .await?;
                 let file_content = buffer.read_with(cx, |buffer, _| buffer.text());
 
-                let notebook = if file_content.trim().is_empty() {
-                    nbformat::v4::Notebook {
-                        nbformat: 4,
-                        nbformat_minor: 5,
-                        cells: vec![],
-                        metadata: serde_json::from_str("{}").unwrap(),
-                    }
-                } else {
-                    let notebook = match nbformat::parse_notebook(&file_content) {
-                        Ok(nb) => nb,
-                        Err(_) => {
-                            // Pre-process to ensure IDs exist
-                            let mut json: serde_json::Value = serde_json::from_str(&file_content)?;
-                            if let Some(cells) =
-                                json.get_mut("cells").and_then(|c| c.as_array_mut())
-                            {
-                                for cell in cells {
-                                    if cell.get("id").is_none() {
-                                        cell["id"] =
-                                            serde_json::Value::String(Uuid::new_v4().to_string());
-                                    }
-                                }
-                            }
-                            let file_content = serde_json::to_string(&json)?;
-                            nbformat::parse_notebook(&file_content)?
-                        }
-                    };
-
-                    upgrade_notebook(notebook)?
-                };
+                let notebook = cx
+                    .background_spawn(async move { parse_and_upgrade_notebook(&file_content) })
+                    .await?;
 
                 let id = project
                     .update(cx, |project, cx| {
@@ -2667,20 +2874,9 @@ impl Item for NotebookEditor {
                 .await?;
 
             let file_content = buffer.read_with(cx, |buffer, _| buffer.text());
-
-            let mut json: serde_json::Value = serde_json::from_str(&file_content)?;
-            if let Some(cells) = json.get_mut("cells").and_then(|c| c.as_array_mut()) {
-                for cell in cells {
-                    if cell.get("id").is_none() {
-                        cell["id"] = serde_json::Value::String(Uuid::new_v4().to_string());
-                    }
-                }
-            }
-            let file_content = serde_json::to_string(&json)?;
-
-            let notebook = nbformat::parse_notebook(&file_content)
-                .context("Failed to parse notebook")
-                .and_then(upgrade_notebook)?;
+            let notebook = cx
+                .background_spawn(async move { parse_and_upgrade_notebook(&file_content) })
+                .await?;
 
             this.update_in(cx, |this, window, cx| {
                 let mut cell_order = vec![];
@@ -2691,6 +2887,7 @@ impl Item for NotebookEditor {
                     cell_order.push(cell_id.clone());
                     let cell_entity =
                         Cell::load(cell, &languages, notebook_language.clone(), window, cx);
+                    Self::subscribe_cell(&cell_id, &cell_entity, window, cx);
                     cell_map.insert(cell_id.clone(), cell_entity);
                 }
 
@@ -2845,8 +3042,34 @@ impl KernelSession for NotebookEditor {
         // Handle kernel status updates (these are broadcast to all)
         if let JupyterMessageContent::Status(status) = &message.content {
             self.kernel.set_execution_state(&status.execution_state);
+            if matches!(
+                status.execution_state,
+                ExecutionState::Idle | ExecutionState::Dead
+            ) {
+                self.clear_all_pending_inputs(cx);
+            }
             self.sync_variable_explorer_kernel_state(cx);
             cx.notify();
+        }
+
+        if let JupyterMessageContent::UpdateDisplayData(update) = &message.content {
+            if let Some(display_id) = update.transient.display_id.as_deref() {
+                for cell in self.cell_map.values() {
+                    if let Cell::Code(code_cell) = cell {
+                        code_cell.update(cx, |cell, cx| {
+                            cell.update_display_data(
+                                &update.data,
+                                &update.metadata,
+                                display_id,
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                }
+                self.save_generation = self.save_generation.wrapping_add(1);
+            }
+            return;
         }
 
         if let JupyterMessageContent::KernelInfoReply(reply) = &message.content {
@@ -2865,20 +3088,37 @@ impl KernelSession for NotebookEditor {
         }
 
         // Handle cell-specific messages
-        if let Some(parent_header) = &message.parent_header {
-            if let Some(cell_id) = self.execution_requests.get(&parent_header.msg_id) {
-                if let Some(Cell::Code(cell)) = self.cell_map.get(cell_id) {
-                    cell.update(cx, |cell, cx| {
-                        cell.handle_message(message, window, cx);
-                    });
-                    self.save_generation = self.save_generation.wrapping_add(1);
+        let routed_cell_id = message
+            .parent_header
+            .as_ref()
+            .and_then(|parent_header| self.execution_requests.get(&parent_header.msg_id))
+            .cloned()
+            .or_else(|| {
+                // Fallback for kernels that emit InputRequest without a matching parent msg_id
+                if matches!(&message.content, JupyterMessageContent::InputRequest(_)) {
+                    self.cell_order.iter().find_map(|cell_id| {
+                        let Cell::Code(cell) = self.cell_map.get(cell_id)? else {
+                            return None;
+                        };
+                        cell.read(cx).is_executing().then(|| cell_id.clone())
+                    })
+                } else {
+                    None
                 }
+            });
 
-                if matches!(&message.content, JupyterMessageContent::ExecuteReply(_))
-                    && self.variable_explorer.read(cx).auto_refresh()
-                {
-                    self.refresh_variables(cx);
-                }
+        if let Some(cell_id) = routed_cell_id {
+            if let Some(Cell::Code(cell)) = self.cell_map.get(&cell_id) {
+                cell.update(cx, |cell, cx| {
+                    cell.handle_message(message, window, cx);
+                });
+                self.save_generation = self.save_generation.wrapping_add(1);
+            }
+
+            if matches!(&message.content, JupyterMessageContent::ExecuteReply(_))
+                && self.variable_explorer.read(cx).auto_refresh()
+            {
+                self.refresh_variables(cx);
             }
         }
     }
@@ -2888,6 +3128,35 @@ impl KernelSession for NotebookEditor {
         self.sync_variable_explorer_kernel_state(cx);
         cx.notify();
     }
+}
+
+fn parse_and_upgrade_notebook(file_content: &str) -> anyhow::Result<nbformat::v4::Notebook> {
+    if file_content.trim().is_empty() {
+        return Ok(nbformat::v4::Notebook {
+            nbformat: 4,
+            nbformat_minor: 5,
+            cells: vec![],
+            metadata: serde_json::from_str("{}").context("Failed to create empty metadata")?,
+        });
+    }
+
+    let notebook = match nbformat::parse_notebook(file_content) {
+        Ok(nb) => nb,
+        Err(_) => {
+            let mut json: serde_json::Value = serde_json::from_str(file_content)?;
+            if let Some(cells) = json.get_mut("cells").and_then(|c| c.as_array_mut()) {
+                for cell in cells {
+                    if cell.get("id").is_none() {
+                        cell["id"] = serde_json::Value::String(Uuid::new_v4().to_string());
+                    }
+                }
+            }
+            let repaired_content = serde_json::to_string(&json)?;
+            nbformat::parse_notebook(&repaired_content)?
+        }
+    };
+
+    upgrade_notebook(notebook)
 }
 
 fn upgrade_notebook(notebook: nbformat::Notebook) -> anyhow::Result<nbformat::v4::Notebook> {
@@ -3560,5 +3829,381 @@ mod tests {
             &manual_request.content,
             JupyterMessageContent::ExecuteRequest(req) if req.silent && !req.store_history
         ));
+    }
+
+    #[test]
+    fn test_default_new_notebook_json_parses_as_valid_v4() -> anyhow::Result<()> {
+        let json = default_new_notebook_json()?;
+        let parsed = parse_and_upgrade_notebook(&json)?;
+        assert_eq!(parsed.nbformat, 4);
+        assert_eq!(parsed.cells.len(), 1);
+        assert!(matches!(parsed.cells[0], nbformat::v4::Cell::Code { .. }));
+        Ok(())
+    }
+
+    #[gpui::test]
+    async fn test_new_jupyter_notebook_creates_unique_files(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            init(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ "untitled.ipynb": "" }))
+            .await;
+
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        let worktree_id = project.read_with(cx, |project, cx| {
+            project.worktrees(cx).next().unwrap().read(cx).id()
+        });
+
+        let next_path =
+            cx.read(|cx| next_available_notebook_path(&project, worktree_id, cx));
+        assert_eq!(next_path.path.as_unix_str(), "untitled-1.ipynb");
+    }
+
+    /// Regression test for interactive stdin (zed#67983):
+    /// 1. Cell execution sends `allow_stdin: true`.
+    /// 2. `InputRequest` routed to the notebook creates a pending prompt on the cell.
+    /// 3. Submitting the prompt emits `InputReply` on `kernel.stdin_tx()` and echoes input
+    ///    (masking password prompts).
+    #[gpui::test]
+    async fn test_notebook_interactive_stdin_end_to_end(cx: &mut TestAppContext) {
+        use jupyter_protocol::{InputRequest, Status};
+
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/notebooks"),
+            json!({ "stdin.ipynb": NOTEBOOK_WITH_ONE_CODE_CELL }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [path!("/notebooks").as_ref()], cx).await;
+        cx.update(|cx| ReplStore::init(fs.clone(), cx));
+
+        let project_path = project.read_with(cx, |project, cx| ProjectPath {
+            worktree_id: project.worktrees(cx).next().unwrap().read(cx).id(),
+            path: rel_path("stdin.ipynb").into(),
+        });
+
+        let notebook_item = cx
+            .update(|cx| {
+                NotebookItem::try_open(&project, &project_path, cx)
+                    .expect("ipynb files should open")
+            })
+            .await
+            .expect("notebook should parse");
+
+        let cx = cx.add_empty_window();
+        let editor = cx.update(|window, cx| {
+            cx.new(|cx| NotebookEditor::new(project.clone(), notebook_item, window, cx))
+        });
+
+        let (request_tx, mut request_rx) = futures::channel::mpsc::channel(16);
+        let (stdin_tx, mut stdin_rx) = futures::channel::mpsc::channel(16);
+
+        editor.update(cx, |editor, cx| {
+            editor.kernel = Kernel::RunningKernel(Box::new(FakeRunningKernel {
+                request_tx,
+                stdin_tx,
+                working_directory: PathBuf::from("/notebooks"),
+                execution_state: ExecutionState::Idle,
+                kernel_info: None,
+            }));
+            editor.sync_variable_explorer_kernel_state(cx);
+        });
+
+        // Execute cell and verify allow_stdin: true.
+        editor.update_in(cx, |editor, window, cx| {
+            editor.run_current_cell(&Run, window, cx);
+        });
+
+        let cell_request = request_rx
+            .try_recv()
+            .expect("cell execute request should be sent");
+        match &cell_request.content {
+            JupyterMessageContent::ExecuteRequest(req) => {
+                assert!(
+                    req.allow_stdin,
+                    "notebook ExecuteRequest must set allow_stdin: true"
+                );
+            }
+            other => panic!("expected ExecuteRequest, got {other:?}"),
+        }
+
+        // Kernel sends password InputRequest for the cell execution.
+        let input_req = JupyterMessage::new(
+            InputRequest {
+                prompt: "Token: ".to_string(),
+                password: true,
+            },
+            Some(&cell_request),
+        );
+        editor.update_in(cx, |editor, window, cx| {
+            editor.route(&input_req, window, cx);
+        });
+
+        let cell_entity = editor.read_with(cx, |editor, _| {
+            let cell_id = editor.cell_order.first().expect("cell exists");
+            match editor.cell_map.get(cell_id) {
+                Some(Cell::Code(cell)) => cell.clone(),
+                _ => panic!("expected code cell"),
+            }
+        });
+
+        cell_entity.read_with(cx, |cell, _| {
+            assert_eq!(cell.pending_input_details(), Some(("Token: ", true)));
+        });
+
+        // User enters secret and submits.
+        cell_entity.update_in(cx, |cell, window, cx| {
+            cell.set_pending_input_text_for_test("s3cr3t", window, cx);
+            cell.submit_input(window, cx);
+        });
+
+        let stdin_reply = stdin_rx
+            .try_recv()
+            .expect("submitting cell stdin should send InputReply on stdin_tx");
+        match &stdin_reply.content {
+            JupyterMessageContent::InputReply(reply) => {
+                assert_eq!(reply.value, "s3cr3t");
+            }
+            other => panic!("expected InputReply, got {other:?}"),
+        }
+        assert_eq!(
+            stdin_reply.parent_header.as_ref().map(|h| &h.msg_id),
+            Some(&input_req.header.msg_id)
+        );
+
+        // Verify password was masked in echoed output and prompt cleared.
+        cell_entity.read_with(cx, |cell, cx| {
+            assert!(!cell.has_pending_input());
+            let nbformat::v4::Cell::Code { outputs, .. } = cell.to_nbformat_cell(cx) else {
+                panic!("expected code cell");
+            };
+            let echoed = match outputs.first() {
+                Some(nbformat::v4::Output::Stream { text, .. }) => &text.0,
+                other => panic!("expected echoed stream output, got {other:?}"),
+            };
+            assert!(echoed.contains("Token: ******"), "got echoed: {echoed:?}");
+            assert!(!echoed.contains("s3cr3t"), "password must not be echoed");
+        });
+
+        // Another InputRequest cleared when kernel goes idle (e.g. interrupted).
+        let second_req = JupyterMessage::new(
+            InputRequest {
+                prompt: "Name: ".to_string(),
+                password: false,
+            },
+            Some(&cell_request),
+        );
+        editor.update_in(cx, |editor, window, cx| {
+            editor.route(&second_req, window, cx);
+        });
+        assert!(cell_entity.read_with(cx, |cell, _| cell.has_pending_input()));
+
+        let idle_msg = JupyterMessage::new(
+            Status {
+                execution_state: ExecutionState::Idle,
+            },
+            Some(&cell_request),
+        );
+        editor.update_in(cx, |editor, window, cx| {
+            editor.route(&idle_msg, window, cx);
+        });
+        assert!(
+            !cell_entity.read_with(cx, |cell, _| cell.has_pending_input()),
+            "pending stdin prompt must clear when kernel transitions to idle"
+        );
+    }
+
+    /// Heavy-notebook performance & streaming behavior:
+    /// 1. Saved outputs stay lazily unhydrated until render/access while remaining serializable.
+    /// 2. Rapid stream bursts merge into a single bounded stream output and truncate cleanly.
+    /// 3. ClearOutput (immediate & deferred wait) and UpdateDisplayData work on code cells.
+    #[gpui::test]
+    async fn test_heavy_notebook_lazy_hydration_and_stream_merging(cx: &mut TestAppContext) {
+        use jupyter_protocol::{
+            ClearOutput, DisplayData, ExecuteReply, ExecutionCount, Media, MediaType, ReplyStatus,
+            Stdio, StreamContent, Transient, UpdateDisplayData,
+        };
+
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+
+        let notebook_with_saved_output = json!({
+            "metadata": { "language_info": { "name": "python" } },
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "cells": [
+                {
+                    "cell_type": "code",
+                    "id": "heavy-cell",
+                    "metadata": {},
+                    "execution_count": 1,
+                    "source": ["print('hi')"],
+                    "outputs": [
+                        {
+                            "output_type": "stream",
+                            "name": "stdout",
+                            "text": ["saved output line\n"]
+                        }
+                    ]
+                }
+            ]
+        })
+        .to_string();
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/notebooks"),
+            json!({ "heavy.ipynb": notebook_with_saved_output }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [path!("/notebooks").as_ref()], cx).await;
+        cx.update(|cx| ReplStore::init(fs.clone(), cx));
+
+        let project_path = project.read_with(cx, |project, cx| ProjectPath {
+            worktree_id: project.worktrees(cx).next().unwrap().read(cx).id(),
+            path: rel_path("heavy.ipynb").into(),
+        });
+
+        let notebook_item = cx
+            .update(|cx| {
+                NotebookItem::try_open(&project, &project_path, cx)
+                    .expect("ipynb files should open")
+            })
+            .await
+            .expect("notebook should parse");
+
+        let cx = cx.add_empty_window();
+        let editor = cx.update(|window, cx| {
+            cx.new(|cx| NotebookEditor::new(project.clone(), notebook_item, window, cx))
+        });
+
+        let cell_entity = editor.read_with(cx, |editor, _| {
+            let cell_id = editor.cell_order.first().expect("cell exists");
+            match editor.cell_map.get(cell_id) {
+                Some(Cell::Code(cell)) => cell.clone(),
+                _ => panic!("expected code cell"),
+            }
+        });
+
+        // Saved outputs are NOT eagerly hydrated on open, yet has_outputs() and save stay intact.
+        cell_entity.read_with(cx, |cell, cx| {
+            assert!(!cell.is_outputs_hydrated());
+            assert!(cell.has_outputs());
+            let nbformat::v4::Cell::Code { outputs, .. } = cell.to_nbformat_cell(cx) else {
+                panic!("expected code cell");
+            };
+            assert_eq!(outputs.len(), 1);
+        });
+
+        // Clear and stream a large burst of 600 lines.
+        let (request_tx, mut request_rx) = futures::channel::mpsc::channel(16);
+        let (stdin_tx, _stdin_rx) = futures::channel::mpsc::channel(16);
+        editor.update(cx, |editor, cx| {
+            editor.kernel = Kernel::RunningKernel(Box::new(FakeRunningKernel {
+                request_tx,
+                stdin_tx,
+                working_directory: PathBuf::from("/notebooks"),
+                execution_state: ExecutionState::Idle,
+                kernel_info: None,
+            }));
+        });
+
+        editor.update_in(cx, |editor, window, cx| {
+            editor.run_current_cell(&Run, window, cx);
+        });
+        let exec_req = request_rx.try_recv().expect("execute request sent");
+
+        editor.update_in(cx, |editor, window, cx| {
+            for i in 0..600 {
+                let msg = JupyterMessage::new(
+                    StreamContent {
+                        name: Stdio::Stdout,
+                        text: format!("line-{i:04}\n"),
+                    },
+                    Some(&exec_req),
+                );
+                editor.route(&msg, window, cx);
+            }
+            let reply = JupyterMessage::new(
+                ExecuteReply {
+                    status: ReplyStatus::Ok,
+                    execution_count: ExecutionCount::new(2),
+                    payload: Vec::new(),
+                    user_expressions: None,
+                    error: None,
+                },
+                Some(&exec_req),
+            );
+            editor.route(&reply, window, cx);
+        });
+
+        // All 600 chunks must merge into ONE stream output (not 600 entities!).
+        cell_entity.read_with(cx, |cell, cx| {
+            assert_eq!(cell.rendered_outputs_len(), 1);
+            let nbformat::v4::Cell::Code { outputs, .. } = cell.to_nbformat_cell(cx) else {
+                panic!("expected code cell");
+            };
+            assert_eq!(outputs.len(), 1);
+            if let nbformat::v4::Output::Stream { text, .. } = &outputs[0] {
+                assert!(text.0.contains("line-0000"));
+                assert!(text.0.contains("line-0599"));
+            } else {
+                panic!("expected merged stream output");
+            }
+        });
+
+        // Verify ClearOutput(wait: true) clears on next output, and UpdateDisplayData updates in place.
+        editor.update_in(cx, |editor, window, cx| {
+            let clear_wait =
+                JupyterMessage::new(ClearOutput { wait: true }, Some(&exec_req));
+            editor.route(&clear_wait, window, cx);
+
+            let display = JupyterMessage::new(
+                DisplayData {
+                    data: Media::new(vec![MediaType::Plain("initial".to_string())]),
+                    metadata: serde_json::Map::new(),
+                    transient: Some(Transient {
+                        display_id: Some("plot-1".to_string()),
+                    }),
+                },
+                Some(&exec_req),
+            );
+            editor.route(&display, window, cx);
+
+            let update = JupyterMessage::new(
+                UpdateDisplayData {
+                    data: Media::new(vec![MediaType::Latex(r"$$E = mc^2$$".to_string())]),
+                    metadata: serde_json::Map::new(),
+                    transient: Transient {
+                        display_id: Some("plot-1".to_string()),
+                    },
+                },
+                None,
+            );
+            editor.route(&update, window, cx);
+        });
+
+        cell_entity.read_with(cx, |cell, _| {
+            assert_eq!(cell.rendered_outputs_len(), 1);
+        });
     }
 }

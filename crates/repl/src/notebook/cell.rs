@@ -18,9 +18,18 @@ use zed_actions::notebook::InterruptKernel;
 
 use crate::{
     notebook::{CODE_BLOCK_INSET, GUTTER_WIDTH},
-    outputs::{Output, plain, plain::TerminalOutput, user_error::ErrorView},
+    outputs::{
+        Output,
+        latex::preprocess_markdown_math,
+        plain::{self, MAX_RETAINED_STREAM_BYTES, TerminalOutput},
+        user_error::ErrorView,
+    },
     repl_settings::ReplSettings,
 };
+
+const DEFAULT_VISIBLE_OUTPUTS_PER_CELL: usize = 24;
+const OUTPUT_PAGE_INCREMENT: usize = 24;
+const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(16);
 
 #[derive(Copy, Clone, PartialEq, PartialOrd)]
 pub enum CellPosition {
@@ -42,6 +51,10 @@ pub enum CellControlType {
 pub enum CellEvent {
     Run(CellId),
     FocusedIn(CellId),
+    InputReply {
+        value: String,
+        parent_message: JupyterMessage,
+    },
 }
 
 pub enum MarkdownCellEvent {
@@ -117,7 +130,7 @@ pub(crate) enum MovementDirection {
 }
 
 fn convert_outputs(
-    outputs: &Vec<nbformat::v4::Output>,
+    outputs: &[nbformat::v4::Output],
     window: &mut Window,
     cx: &mut App,
 ) -> Vec<Output> {
@@ -125,19 +138,24 @@ fn convert_outputs(
         .iter()
         .map(|output| match output {
             nbformat::v4::Output::Stream { text, .. } => Output::Stream {
-                content: cx.new(|cx| TerminalOutput::from(&text.0, window, cx)),
+                content: cx.new(|cx| TerminalOutput::from_bounded(&text.0, window, cx)),
             },
             nbformat::v4::Output::DisplayData(display_data) => {
-                Output::new(&display_data.data, None, window, cx)
+                Output::new_with_metadata(&display_data.data, Some(&display_data.metadata), None, window, cx)
             }
-            nbformat::v4::Output::ExecuteResult(execute_result) => {
-                Output::new(&execute_result.data, None, window, cx)
-            }
+            nbformat::v4::Output::ExecuteResult(execute_result) => Output::new_with_metadata(
+                &execute_result.data,
+                Some(&execute_result.metadata),
+                None,
+                window,
+                cx,
+            ),
             nbformat::v4::Output::Error(error) => Output::ErrorOutput(ErrorView {
                 ename: error.ename.clone(),
                 evalue: error.evalue.clone(),
-                traceback: cx
-                    .new(|cx| TerminalOutput::from(&error.traceback.join("\n"), window, cx)),
+                traceback: cx.new(|cx| {
+                    TerminalOutput::from_bounded(&error.traceback.join("\n"), window, cx)
+                }),
             }),
         })
         .collect()
@@ -215,13 +233,14 @@ impl Cell {
             } => {
                 let text = source.concat();
                 let raw_outputs = outputs.clone();
-                let outputs = convert_outputs(outputs, window, cx);
 
+                // Defer output entity hydration until the cell is rendered in the
+                // virtualized list so large notebooks open instantaneously.
                 Cell::Code(cx.new(|cx| {
                     CodeCell::new(
                         CellSource::Existing {
                             execution_count: *execution_count,
-                            outputs,
+                            outputs: Vec::new(),
                             raw_outputs,
                         },
                         id.clone(),
@@ -480,7 +499,8 @@ impl MarkdownCell {
             editor
         });
 
-        let markdown = cx.new(|cx| Markdown::new(source.clone().into(), None, None, cx));
+        let rendered_source = preprocess_markdown_math(&source);
+        let markdown = cx.new(|cx| Markdown::new(rendered_source.into(), None, None, cx));
 
         let editor_subscription =
             cx.subscribe(&editor, move |this, _editor, event, cx| match event {
@@ -557,8 +577,9 @@ impl MarkdownCell {
             .unwrap_or_default();
 
         self.source = source.clone();
+        let rendered_source = preprocess_markdown_math(&source);
         self.markdown.update(cx, |markdown, cx| {
-            markdown.reset(source.into(), cx);
+            markdown.reset(rendered_source.into(), cx);
         });
     }
 
@@ -688,6 +709,26 @@ impl Render for MarkdownCell {
     }
 }
 
+struct PendingCellInput {
+    prompt: String,
+    password: bool,
+    editor: Entity<Editor>,
+    parent_message: JupyterMessage,
+}
+
+struct PendingStreamChunk {
+    stream_name: &'static str,
+    text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputLayout {
+    #[default]
+    Below,
+    Right,
+    Left,
+}
+
 pub struct CodeCell {
     id: CellId,
     metadata: CellMetadata,
@@ -696,8 +737,16 @@ pub struct CodeCell {
     editor: Entity<editor::Editor>,
     outputs: Vec<Output>,
     raw_outputs: Vec<nbformat::v4::Output>,
+    outputs_hydrated: bool,
+    outputs_collapsed: bool,
+    visible_output_limit: usize,
+    pending_input: Option<PendingCellInput>,
+    pending_stream: Option<PendingStreamChunk>,
+    last_stream_flush: Option<Instant>,
+    _stream_flush_task: Task<()>,
     selected: bool,
     cell_position: Option<CellPosition>,
+    output_layout: OutputLayout,
     _language_task: Task<()>,
     _reparse_task: Task<()>,
     execution_start_time: Option<Instant>,
@@ -774,6 +823,7 @@ impl CodeCell {
         });
 
         let (execution_count, outputs, raw_outputs) = cell_source.into_outputs();
+        let outputs_hydrated = raw_outputs.is_empty() || !outputs.is_empty();
 
         Self {
             id,
@@ -783,8 +833,16 @@ impl CodeCell {
             editor,
             outputs,
             raw_outputs,
+            outputs_hydrated,
+            outputs_collapsed: false,
+            visible_output_limit: DEFAULT_VISIBLE_OUTPUTS_PER_CELL,
+            pending_input: None,
+            pending_stream: None,
+            last_stream_flush: None,
+            _stream_flush_task: Task::ready(()),
             selected: false,
             cell_position: None,
+            output_layout: OutputLayout::Below,
             execution_start_time: None,
             execution_duration: None,
             is_executing: false,
@@ -807,6 +865,15 @@ impl CodeCell {
 
     pub fn editor(&self) -> &Entity<editor::Editor> {
         &self.editor
+    }
+
+    pub fn set_output_layout(&mut self, layout: OutputLayout) -> &mut Self {
+        self.output_layout = layout;
+        self
+    }
+
+    pub fn output_layout(&self) -> OutputLayout {
+        self.output_layout
     }
 
     pub fn current_source(&self, cx: &App) -> String {
@@ -836,13 +903,55 @@ impl CodeCell {
     }
 
     pub fn has_outputs(&self) -> bool {
-        !self.outputs.is_empty() || !self.raw_outputs.is_empty()
+        !self.outputs.is_empty() || !self.raw_outputs.is_empty() || self.pending_stream.is_some()
+    }
+
+    pub fn has_pending_input(&self) -> bool {
+        self.pending_input.is_some()
+    }
+
+    pub fn clear_pending_input(&mut self) {
+        self.pending_input = None;
     }
 
     pub fn clear_outputs(&mut self) {
         self.outputs.clear();
         self.raw_outputs.clear();
+        self.outputs_hydrated = true;
+        self.outputs_collapsed = false;
+        self.visible_output_limit = DEFAULT_VISIBLE_OUTPUTS_PER_CELL;
+        self.pending_input = None;
+        self.pending_stream = None;
+        self.last_stream_flush = None;
+        self._stream_flush_task = Task::ready(());
         self.execution_duration = None;
+    }
+
+    pub fn toggle_outputs_collapsed(&mut self, cx: &mut Context<Self>) {
+        self.outputs_collapsed = !self.outputs_collapsed;
+        cx.notify();
+    }
+
+    pub fn outputs_collapsed(&self) -> bool {
+        self.outputs_collapsed
+    }
+
+    pub fn rendered_outputs_len(&self) -> usize {
+        self.outputs.len()
+    }
+
+    pub fn is_outputs_hydrated(&self) -> bool {
+        self.outputs_hydrated
+    }
+
+    pub fn ensure_outputs_hydrated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.outputs_hydrated {
+            return;
+        }
+        self.outputs_hydrated = true;
+        if !self.raw_outputs.is_empty() {
+            self.outputs = convert_outputs(&self.raw_outputs, window, cx);
+        }
     }
 
     pub fn has_execution_count(&self) -> bool {
@@ -856,6 +965,7 @@ impl CodeCell {
     pub fn start_execution(&mut self) {
         self.execution_start_time = Some(Instant::now());
         self.execution_duration = None;
+        self.pending_input = None;
         self.is_executing = true;
     }
 
@@ -863,11 +973,87 @@ impl CodeCell {
         if let Some(start_time) = self.execution_start_time.take() {
             self.execution_duration = Some(start_time.elapsed());
         }
+        self.pending_input = None;
         self.is_executing = false;
     }
 
     pub fn is_executing(&self) -> bool {
         self.is_executing
+    }
+
+    pub fn handle_input_request(
+        &mut self,
+        message: &JupyterMessage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let JupyterMessageContent::InputRequest(input_request) = &message.content {
+            self.flush_pending_stream(window, cx);
+            let prompt = input_request.prompt.clone();
+            let password = input_request.password;
+
+            let editor = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text("Type here and press Enter", window, cx);
+                if password {
+                    editor.set_masked(true, cx);
+                }
+                editor
+            });
+            window.focus(&editor.focus_handle(cx), cx);
+
+            self.pending_input = Some(PendingCellInput {
+                prompt,
+                password,
+                editor,
+                parent_message: message.clone(),
+            });
+            cx.notify();
+        }
+    }
+
+    pub fn submit_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pending_input) = self.pending_input.take() {
+            let value = pending_input.editor.read(cx).text(cx);
+
+            let display_text = if pending_input.password {
+                format!(
+                    "{}{}\n",
+                    pending_input.prompt,
+                    "*".repeat(value.chars().count())
+                )
+            } else {
+                format!("{}{}\n", pending_input.prompt, value)
+            };
+            self.append_stream_now("stdout", &display_text, window, cx);
+
+            cx.emit(CellEvent::InputReply {
+                value,
+                parent_message: pending_input.parent_message,
+            });
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pending_input_text_for_test(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pending) = &self.pending_input {
+            pending.editor.update(cx, |editor, cx| {
+                editor.set_text(text, window, cx);
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_input_details(&self) -> Option<(&str, bool)> {
+        self.pending_input
+            .as_ref()
+            .map(|pending| (pending.prompt.as_str(), pending.password))
     }
 
     /// Displays a kernel-level failure (e.g. the kernel failed to launch because
@@ -879,10 +1065,11 @@ impl CodeCell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.ensure_outputs_hydrated(window, cx);
         self.outputs.push(Output::ErrorOutput(ErrorView {
             ename: "Kernel Error".to_string(),
             evalue: "cell could not be executed".to_string(),
-            traceback: cx.new(|cx| TerminalOutput::from(error_message, window, cx)),
+            traceback: cx.new(|cx| TerminalOutput::from_bounded(error_message, window, cx)),
         }));
         self.raw_outputs
             .push(nbformat::v4::Output::Error(nbformat::v4::ErrorOutput {
@@ -891,6 +1078,7 @@ impl CodeCell {
                 traceback: error_message.lines().map(ToString::to_string).collect(),
             }));
         self.execution_start_time = None;
+        self.pending_input = None;
         self.is_executing = false;
         cx.notify();
     }
@@ -912,6 +1100,120 @@ impl CodeCell {
         }
     }
 
+    fn clear_if_wait_marker(&mut self) {
+        if matches!(self.outputs.last(), Some(Output::ClearOutputWaitMarker)) {
+            self.outputs.clear();
+            self.raw_outputs.clear();
+        }
+    }
+
+    fn append_raw_stream(raw_outputs: &mut Vec<nbformat::v4::Output>, name: &str, text: &str) {
+        if let Some(nbformat::v4::Output::Stream {
+            name: last_name,
+            text: last_text,
+        }) = raw_outputs.last_mut()
+            && last_name == name
+        {
+            last_text.0.push_str(text);
+            if last_text.0.len() > MAX_RETAINED_STREAM_BYTES {
+                let keep_tail = MAX_RETAINED_STREAM_BYTES - (MAX_RETAINED_STREAM_BYTES / 4);
+                let head_keep = MAX_RETAINED_STREAM_BYTES / 4;
+                let mut head_end = head_keep.min(last_text.0.len());
+                while head_end > 0 && !last_text.0.is_char_boundary(head_end) {
+                    head_end -= 1;
+                }
+                let mut tail_start = last_text.0.len().saturating_sub(keep_tail);
+                while tail_start < last_text.0.len() && !last_text.0.is_char_boundary(tail_start) {
+                    tail_start += 1;
+                }
+                if tail_start > head_end {
+                    let mut compacted = String::with_capacity(MAX_RETAINED_STREAM_BYTES + 64);
+                    compacted.push_str(&last_text.0[..head_end]);
+                    compacted.push_str("\n... [earlier output omitted to cap memory] ...\n");
+                    compacted.push_str(&last_text.0[tail_start..]);
+                    last_text.0 = compacted;
+                }
+            }
+            return;
+        }
+
+        let initial = if text.len() > MAX_RETAINED_STREAM_BYTES {
+            let mut end = MAX_RETAINED_STREAM_BYTES;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}\n... [output truncated] ...\n", &text[..end])
+        } else {
+            text.to_string()
+        };
+        raw_outputs.push(nbformat::v4::Output::Stream {
+            name: name.to_string(),
+            text: nbformat::v4::MultilineString(initial),
+        });
+    }
+
+    fn append_stream_now(
+        &mut self,
+        stream_name: &str,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        self.ensure_outputs_hydrated(window, cx);
+        self.clear_if_wait_marker();
+        Self::append_raw_stream(&mut self.raw_outputs, stream_name, text);
+
+        if let Some(Output::Stream { content }) = self.outputs.last_mut() {
+            content.update(cx, |terminal, cx| {
+                terminal.append_text(text, cx);
+                cx.notify();
+            });
+        } else {
+            self.outputs.push(Output::Stream {
+                content: cx.new(|cx| TerminalOutput::from_bounded(text, window, cx)),
+            });
+        }
+        self.last_stream_flush = Some(Instant::now());
+    }
+
+    pub fn flush_pending_stream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pending) = self.pending_stream.take() {
+            self.append_stream_now(pending.stream_name, &pending.text, window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn update_display_data(
+        &mut self,
+        data: &jupyter_protocol::Media,
+        metadata: &serde_json::Map<String, serde_json::Value>,
+        display_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.ensure_outputs_hydrated(window, cx);
+        let mut updated = false;
+        for output in &mut self.outputs {
+            if output.display_id().as_deref() == Some(display_id) {
+                *output = Output::new_with_metadata(
+                    data,
+                    Some(metadata),
+                    Some(display_id.to_owned()),
+                    window,
+                    cx,
+                );
+                updated = true;
+            }
+        }
+        if updated {
+            cx.notify();
+        }
+        updated
+    }
+
     pub fn handle_message(
         &mut self,
         message: &JupyterMessage,
@@ -920,21 +1222,64 @@ impl CodeCell {
     ) {
         match &message.content {
             JupyterMessageContent::StreamContent(stream) => {
-                self.outputs.push(Output::Stream {
-                    content: cx.new(|cx| TerminalOutput::from(&stream.text, window, cx)),
-                });
                 let name = match stream.name {
                     Stdio::Stdout => "stdout",
                     Stdio::Stderr => "stderr",
                 };
-                self.raw_outputs.push(nbformat::v4::Output::Stream {
-                    name: name.to_string(),
-                    text: nbformat::v4::MultilineString(stream.text.clone()),
+                let should_flush_immediately = self.pending_stream.is_none()
+                    && self
+                        .last_stream_flush
+                        .is_none_or(|last| last.elapsed() >= STREAM_FLUSH_INTERVAL);
+
+                if should_flush_immediately {
+                    self.append_stream_now(name, &stream.text, window, cx);
+                    cx.notify();
+                    return;
+                }
+
+                // Coalesce high-frequency stream bursts (~60fps) without blocking the UI thread.
+                if let Some(pending) = self.pending_stream.as_mut() {
+                    if pending.stream_name == name {
+                        pending.text.push_str(&stream.text);
+                        return;
+                    } else {
+                        self.flush_pending_stream(window, cx);
+                    }
+                }
+
+                self.pending_stream = Some(PendingStreamChunk {
+                    stream_name: name,
+                    text: stream.text.clone(),
                 });
+                let background_executor = cx.background_executor().clone();
+                self._stream_flush_task = cx.spawn_in(window, async move |this, cx| {
+                    background_executor.timer(STREAM_FLUSH_INTERVAL).await;
+                    this.update_in(cx, |cell, window, cx| {
+                        cell.flush_pending_stream(window, cx);
+                    })
+                    .ok();
+                });
+                return;
+            }
+            JupyterMessageContent::InputRequest(_) => {
+                self.handle_input_request(message, window, cx);
+                return;
             }
             JupyterMessageContent::DisplayData(display_data) => {
-                self.outputs
-                    .push(Output::new(&display_data.data, None, window, cx));
+                self.flush_pending_stream(window, cx);
+                self.ensure_outputs_hydrated(window, cx);
+                self.clear_if_wait_marker();
+                let display_id = display_data
+                    .transient
+                    .as_ref()
+                    .and_then(|t| t.display_id.clone());
+                self.outputs.push(Output::new_with_metadata(
+                    &display_data.data,
+                    Some(&display_data.metadata),
+                    display_id,
+                    window,
+                    cx,
+                ));
                 self.raw_outputs.push(nbformat::v4::Output::DisplayData(
                     nbformat::v4::DisplayData {
                         data: display_data.data.clone(),
@@ -943,8 +1288,20 @@ impl CodeCell {
                 ));
             }
             JupyterMessageContent::ExecuteResult(execute_result) => {
-                self.outputs
-                    .push(Output::new(&execute_result.data, None, window, cx));
+                self.flush_pending_stream(window, cx);
+                self.ensure_outputs_hydrated(window, cx);
+                self.clear_if_wait_marker();
+                let display_id = execute_result
+                    .transient
+                    .as_ref()
+                    .and_then(|t| t.display_id.clone());
+                self.outputs.push(Output::new_with_metadata(
+                    &execute_result.data,
+                    Some(&execute_result.metadata),
+                    display_id,
+                    window,
+                    cx,
+                ));
                 self.raw_outputs.push(nbformat::v4::Output::ExecuteResult(
                     nbformat::v4::ExecuteResult {
                         execution_count: execute_result.execution_count,
@@ -953,21 +1310,50 @@ impl CodeCell {
                     },
                 ));
             }
+            JupyterMessageContent::UpdateDisplayData(update) => {
+                self.flush_pending_stream(window, cx);
+                if let Some(display_id) = update.transient.display_id.as_deref() {
+                    self.update_display_data(&update.data, &update.metadata, display_id, window, cx);
+                }
+                return;
+            }
+            JupyterMessageContent::ClearOutput(options) => {
+                self.pending_stream = None;
+                self._stream_flush_task = Task::ready(());
+                self.ensure_outputs_hydrated(window, cx);
+                if !options.wait {
+                    self.outputs.clear();
+                    self.raw_outputs.clear();
+                } else {
+                    self.outputs.push(Output::ClearOutputWaitMarker);
+                }
+            }
             JupyterMessageContent::ExecuteInput(input) => {
                 self.execution_count = serde_json::to_value(&input.execution_count)
                     .ok()
                     .and_then(|v| v.as_i64())
                     .map(|v| v as i32);
             }
-            JupyterMessageContent::ExecuteReply(_) => {
+            JupyterMessageContent::ExecuteReply(reply) => {
+                self.flush_pending_stream(window, cx);
+                for payload in &reply.payload {
+                    if let jupyter_protocol::Payload::Page { data, .. } = payload {
+                        self.ensure_outputs_hydrated(window, cx);
+                        self.outputs.push(Output::new(data, None, window, cx));
+                    }
+                }
                 self.finish_execution();
             }
             JupyterMessageContent::ErrorOutput(error) => {
+                self.flush_pending_stream(window, cx);
+                self.ensure_outputs_hydrated(window, cx);
+                self.clear_if_wait_marker();
                 self.outputs.push(Output::ErrorOutput(ErrorView {
                     ename: error.ename.clone(),
                     evalue: error.evalue.clone(),
-                    traceback: cx
-                        .new(|cx| TerminalOutput::from(&error.traceback.join("\n"), window, cx)),
+                    traceback: cx.new(|cx| {
+                        TerminalOutput::from_bounded(&error.traceback.join("\n"), window, cx)
+                    }),
                 }));
                 self.raw_outputs
                     .push(nbformat::v4::Output::Error(nbformat::v4::ErrorOutput {
@@ -983,6 +1369,12 @@ impl CodeCell {
 
     pub fn gutter_output(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_selected = self.selected();
+        let is_collapsed = self.outputs_collapsed;
+        let toggle_icon = if is_collapsed {
+            IconName::ChevronRight
+        } else {
+            IconName::ChevronDown
+        };
 
         div()
             .relative()
@@ -1017,7 +1409,16 @@ impl CodeCell {
                         .items_center()
                         .justify_center()
                         .bg(cx.theme().colors().tab_bar_background)
-                        .child(IconButton::new("control", IconName::Ellipsis)),
+                        .child(
+                            IconButton::new(
+                                (ElementId::from(self.id.to_string()), "toggle-output"),
+                                toggle_icon,
+                            )
+                            .icon_size(IconSize::XSmall)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_outputs_collapsed(cx);
+                            })),
+                        ),
                 )
             })
     }
@@ -1150,6 +1551,10 @@ impl RunnableCell for CodeCell {
 
 impl Render for CodeCell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.outputs_collapsed {
+            self.ensure_outputs_hydrated(window, cx);
+        }
+
         let output_max_height = ReplSettings::get_global(cx).output_max_height_lines;
         let output_max_height = if output_max_height > 0 {
             Some(window.line_height() * output_max_height as f32)
@@ -1168,58 +1573,266 @@ impl Render for CodeCell {
             .and_then(|buffer| buffer.read(cx).language())
             .map(|lang| lang.name().to_string());
 
-        v_flex()
-            .size_full()
-            // TODO: Move base cell render into trait impl so we don't have to repeat this
-            .children(self.cell_position_spacer(true, window, cx))
-            // Editor portion
-            .child(
-                h_flex()
-                    .w_full()
-                    .pr_6()
-                    .rounded_xs()
-                    .items_start()
-                    .gap(DynamicSpacing::Base08.rems(cx))
-                    .bg(self.selected_bg_color(window, cx))
-                    .child(self.gutter(window, cx))
-                    .child(
-                        div().py_1p5().w_full().child(
-                            div()
-                                .relative()
-                                .flex()
-                                .size_full()
-                                .flex_1()
-                                .py_3()
-                                .px_5()
-                                .rounded_lg()
-                                .border_1()
-                                .border_color(cx.theme().colors().border)
-                                .bg(cx.theme().colors().editor_background)
-                                .child(div().w_full().child(self.editor.clone()))
-                                // lang badge in top-right corner
-                                .when_some(language_name, |this, name| {
+        let pending_input_element = self.pending_input.as_ref().map(|pending_input| {
+            let prompt_label = if pending_input.prompt.is_empty() {
+                "Input:".to_string()
+            } else {
+                pending_input.prompt.clone()
+            };
+
+            div()
+                .mt_2()
+                .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
+                    this.submit_input(window, cx);
+                }))
+                .w_full()
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(Label::new(prompt_label).color(Color::Muted).size(LabelSize::Small))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .px_2()
+                                        .py_1()
+                                        .border_1()
+                                        .border_color(cx.theme().colors().border_focused)
+                                        .bg(cx.theme().colors().editor_background)
+                                        .rounded_md()
+                                        .child(pending_input.editor.clone()),
+                                )
+                                .child(
+                                    Button::new(
+                                        (ElementId::from(self.id.to_string()), "submit-stdin"),
+                                        "Submit",
+                                    )
+                                    .style(ButtonStyle::Filled)
+                                    .label_size(LabelSize::Small)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_input(window, cx);
+                                    })),
+                                ),
+                        ),
+                )
+        });
+
+        let total_outputs = self.outputs.len();
+        let shown_outputs = self.visible_output_limit.min(total_outputs);
+        let hidden_outputs = total_outputs.saturating_sub(shown_outputs);
+        let outputs_collapsed = self.outputs_collapsed;
+        let show_output_area = self.has_outputs()
+            || self.pending_input.is_some()
+            || self.execution_duration.is_some()
+            || self.is_executing;
+
+        let selected_bg = self.selected_bg_color(window, cx);
+        let editor_card = div().py_1p5().w_full().child(
+            div()
+                .relative()
+                .flex()
+                .size_full()
+                .flex_1()
+                .py_3()
+                .px_5()
+                .rounded_lg()
+                .border_1()
+                .border_color(cx.theme().colors().border)
+                .bg(cx.theme().colors().editor_background)
+                .child(div().w_full().child(self.editor.clone()))
+                // lang badge in top-right corner
+                .when_some(language_name, |this, name| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .top_1()
+                            .right_2()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .bg(cx.theme().colors().element_background.opacity(0.7))
+                            .text_xs()
+                            .text_color(cx.theme().colors().text_muted)
+                            .child(name),
+                    )
+                }),
+        );
+
+        let output_card = show_output_area.then(|| {
+            let execution_time_label = self.execution_duration.map(Self::format_duration);
+            let is_executing = self.is_executing;
+            let cell_id_str = self.id.to_string();
+            div().py_1p5().w_full().child(
+                v_flex()
+                    .size_full()
+                    .flex_1()
+                    .py_3()
+                    .px_5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    // execution status/time at the TOP
+                    .when(is_executing || execution_time_label.is_some(), |this| {
+                        let time_element = if is_executing {
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    Icon::new(IconName::ArrowCircle)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Warning)
+                                        .with_rotate_animation(2)
+                                        .into_any_element(),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().colors().text_muted)
+                                        .child("Running..."),
+                                )
+                                .into_any_element()
+                        } else if let Some(duration_text) = execution_time_label.clone() {
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    Icon::new(IconName::Check)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Success),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().colors().text_muted)
+                                        .child(duration_text),
+                                )
+                                .into_any_element()
+                        } else {
+                            div().into_any_element()
+                        };
+                        this.child(div().mb_2().child(time_element))
+                    })
+                    .when(outputs_collapsed, |this| {
+                        let output_count = self.outputs.len().max(self.raw_outputs.len());
+                        this.child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Label::new(format!(
+                                        "{output_count} output{} collapsed",
+                                        if output_count == 1 { "" } else { "s" }
+                                    ))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                                )
+                                .child(
+                                    Button::new(
+                                        (ElementId::from(cell_id_str.clone()), "expand-outputs"),
+                                        "Expand",
+                                    )
+                                    .style(ButtonStyle::Subtle)
+                                    .label_size(LabelSize::XSmall)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_outputs_collapsed(cx);
+                                    })),
+                                ),
+                        )
+                    })
+                    .when(!outputs_collapsed, |this| {
+                        this.child(
+                            v_flex()
+                                .id((ElementId::from(cell_id_str.clone()), "output-scroll"))
+                                .w_full()
+                                .gap_2()
+                                .when_some(output_max_width, |div, max_width| {
+                                    div.max_w(max_width).overflow_x_scroll()
+                                })
+                                .when_some(output_max_height, |div, max_height| {
+                                    div.max_h(max_height).overflow_y_scroll()
+                                })
+                                .children(self.outputs.iter().take(shown_outputs).map(|output| {
+                                    div().children(output.content(window, cx))
+                                }))
+                                .when(hidden_outputs > 0, |this| {
                                     this.child(
-                                        div()
-                                            .absolute()
-                                            .top_1()
-                                            .right_2()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_md()
-                                            .bg(cx.theme().colors().element_background.opacity(0.7))
-                                            .text_xs()
-                                            .text_color(cx.theme().colors().text_muted)
-                                            .child(name),
+                                        h_flex()
+                                            .gap_2()
+                                            .pt_1()
+                                            .items_center()
+                                            .child(
+                                                Label::new(format!(
+                                                    "Showing {shown_outputs} of {total_outputs} outputs"
+                                                ))
+                                                .size(LabelSize::XSmall)
+                                                .color(Color::Muted),
+                                            )
+                                            .child(
+                                                Button::new(
+                                                    (
+                                                        ElementId::from(cell_id_str.clone()),
+                                                        "cell-show-more-outputs",
+                                                    ),
+                                                    format!(
+                                                        "Show {} more",
+                                                        hidden_outputs.min(OUTPUT_PAGE_INCREMENT)
+                                                    ),
+                                                )
+                                                .style(ButtonStyle::Subtle)
+                                                .label_size(LabelSize::XSmall)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.visible_output_limit =
+                                                        this.visible_output_limit.saturating_add(
+                                                            OUTPUT_PAGE_INCREMENT,
+                                                        );
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                Button::new(
+                                                    (
+                                                        ElementId::from(cell_id_str.clone()),
+                                                        "cell-show-all-outputs",
+                                                    ),
+                                                    "Show all",
+                                                )
+                                                .style(ButtonStyle::Subtle)
+                                                .label_size(LabelSize::XSmall)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.visible_output_limit = this.outputs.len();
+                                                    cx.notify();
+                                                })),
+                                            ),
                                     )
                                 }),
-                        ),
-                    ),
+                        )
+                    })
+                    .children(pending_input_element),
             )
-            .when(
-                self.has_outputs() || self.execution_duration.is_some() || self.is_executing,
-                |this| {
-                    let execution_time_label = self.execution_duration.map(Self::format_duration);
-                    let is_executing = self.is_executing;
+        });
+
+        let mut container = v_flex()
+            .size_full()
+            // TODO: Move base cell render into trait impl so we don't have to repeat this
+            .children(self.cell_position_spacer(true, window, cx));
+
+        container = match self.output_layout {
+            OutputLayout::Below => container
+                .child(
+                    h_flex()
+                        .w_full()
+                        .pr_6()
+                        .rounded_xs()
+                        .items_start()
+                        .gap(DynamicSpacing::Base08.rems(cx))
+                        .bg(selected_bg)
+                        .child(self.gutter(window, cx))
+                        .child(editor_card),
+                )
+                .when_some(output_card, |this, output_card| {
                     this.child(
                         h_flex()
                             .w_full()
@@ -1227,90 +1840,42 @@ impl Render for CodeCell {
                             .rounded_xs()
                             .items_start()
                             .gap(DynamicSpacing::Base08.rems(cx))
-                            .bg(self.selected_bg_color(window, cx))
+                            .bg(selected_bg)
                             .child(self.gutter_output(window, cx))
-                            .child(
-                                div().py_1p5().w_full().child(
-                                    v_flex()
-                                        .size_full()
-                                        .flex_1()
-                                        .py_3()
-                                        .px_5()
-                                        .rounded_lg()
-                                        .border_1()
-                                        // execution status/time at the TOP
-                                        .when(
-                                            is_executing || execution_time_label.is_some(),
-                                            |this| {
-                                                let time_element = if is_executing {
-                                                    h_flex()
-                                                        .gap_1()
-                                                        .items_center()
-                                                        .child(
-                                                            Icon::new(IconName::ArrowCircle)
-                                                                .size(IconSize::XSmall)
-                                                                .color(Color::Warning)
-                                                                .with_rotate_animation(2)
-                                                                .into_any_element(),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(
-                                                                    cx.theme().colors().text_muted,
-                                                                )
-                                                                .child("Running..."),
-                                                        )
-                                                        .into_any_element()
-                                                } else if let Some(duration_text) =
-                                                    execution_time_label.clone()
-                                                {
-                                                    h_flex()
-                                                        .gap_1()
-                                                        .items_center()
-                                                        .child(
-                                                            Icon::new(IconName::Check)
-                                                                .size(IconSize::XSmall)
-                                                                .color(Color::Success),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(
-                                                                    cx.theme().colors().text_muted,
-                                                                )
-                                                                .child(duration_text),
-                                                        )
-                                                        .into_any_element()
-                                                } else {
-                                                    div().into_any_element()
-                                                };
-                                                this.child(div().mb_2().child(time_element))
-                                            },
-                                        )
-                                        // output at bottom
-                                        .child(
-                                            div()
-                                                .id((
-                                                    ElementId::from(self.id.to_string()),
-                                                    "output-scroll",
-                                                ))
-                                                .w_full()
-                                                .when_some(output_max_width, |div, max_width| {
-                                                    div.max_w(max_width).overflow_x_scroll()
-                                                })
-                                                .when_some(output_max_height, |div, max_height| {
-                                                    div.max_h(max_height).overflow_y_scroll()
-                                                })
-                                                .children(self.outputs.iter().map(|output| {
-                                                    div().children(output.content(window, cx))
-                                                })),
-                                        ),
-                                ),
-                            ),
+                            .child(output_card),
                     )
-                },
-            )
+                }),
+            OutputLayout::Right => container.child(
+                h_flex()
+                    .w_full()
+                    .pr_6()
+                    .rounded_xs()
+                    .items_start()
+                    .gap(DynamicSpacing::Base08.rems(cx))
+                    .bg(selected_bg)
+                    .child(self.gutter(window, cx))
+                    .child(div().flex_1().min_w_0().child(editor_card))
+                    .when_some(output_card, |row, output_card| {
+                        row.child(div().flex_1().min_w_0().child(output_card))
+                    }),
+            ),
+            OutputLayout::Left => container.child(
+                h_flex()
+                    .w_full()
+                    .pr_6()
+                    .rounded_xs()
+                    .items_start()
+                    .gap(DynamicSpacing::Base08.rems(cx))
+                    .bg(selected_bg)
+                    .child(self.gutter(window, cx))
+                    .when_some(output_card, |row, output_card| {
+                        row.child(div().flex_1().min_w_0().child(output_card))
+                    })
+                    .child(div().flex_1().min_w_0().child(editor_card)),
+            ),
+        };
+
+        container
             // TODO: Move base cell render into trait impl so we don't have to repeat this
             .children(self.cell_position_spacer(false, window, cx))
     }

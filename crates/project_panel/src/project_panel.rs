@@ -1205,6 +1205,10 @@ impl ProjectPanel {
                         })
                     } else {
                         menu.action("New File", Box::new(NewFile))
+                            .action(
+                                "New Jupyter Notebook",
+                                Box::new(zed_actions::notebook::NewNotebook),
+                            )
                             .action("New Folder", Box::new(NewDirectory))
                             .separator()
                             .when(is_local, |menu| {

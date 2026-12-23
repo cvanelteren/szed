@@ -1384,6 +1384,25 @@ fn register_actions(
                 )
                 .detach_and_log_err(cx);
             }
+        })
+        .register_action({
+            let app_state = app_state.clone();
+            move |_, _: &zed_actions::notebook::NewNotebook, _, cx| {
+                open_new(
+                    Default::default(),
+                    app_state.clone(),
+                    cx,
+                    |workspace, window, cx| {
+                        repl::notebook::new_jupyter_notebook(
+                            workspace,
+                            &zed_actions::notebook::NewNotebook,
+                            window,
+                            cx,
+                        )
+                    },
+                )
+                .detach_and_log_err(cx);
+            }
         });
 
     #[cfg(not(target_os = "windows"))]

@@ -1857,7 +1857,7 @@
     },
   },
   {
-    "context": "OrcaPanelComposer",
+    "context": "OrcaPanelComposer > Editor",
     "use_key_equivalents": true,
     "bindings": {
       "enter": "orca_panel::SendMessage",

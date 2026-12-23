@@ -40,10 +40,16 @@ use language::Buffer;
 use ui::{CommonAnimationExt, CopyButton, IconButton, Tooltip, prelude::*};
 
 mod image;
-use image::ImageView;
+pub(crate) use image::{ImageDisplayMetadata, ImageView};
+
+pub(crate) mod latex;
+use latex::LatexView;
 
 mod markdown;
 use markdown::MarkdownView;
+
+mod svg;
+use svg::SvgView;
 
 mod table;
 use table::TableView;
@@ -52,6 +58,7 @@ mod json;
 use json::JsonView;
 
 mod html;
+use html::{HtmlView, SiblingVisualPreview};
 
 pub mod plain;
 use plain::TerminalOutput;
@@ -66,16 +73,58 @@ use settings::Settings;
 /// When deciding what to render from a collection of mediatypes, we need to rank them in order of importance
 fn rank_mime_type(mimetype: &MediaType) -> usize {
     match mimetype {
-        MediaType::DataTable(_) => 7,
-        MediaType::Html(_) => 6,
-        MediaType::Json(_) => 5,
-        MediaType::Png(_) => 4,
-        MediaType::Jpeg(_) => 3,
-        MediaType::Markdown(_) => 2,
+        MediaType::DataTable(_) => 12,
+        MediaType::Plotly(_)
+        | MediaType::VegaLiteV2(_)
+        | MediaType::VegaLiteV3(_)
+        | MediaType::VegaLiteV4(_)
+        | MediaType::VegaLiteV5(_)
+        | MediaType::VegaLiteV6(_)
+        | MediaType::VegaV3(_)
+        | MediaType::VegaV4(_)
+        | MediaType::VegaV5(_) => 11,
+        MediaType::Html(_) => 10,
+        MediaType::Svg(_) => 9,
+        MediaType::Json(_) => 8,
+        MediaType::Png(_) => 7,
+        MediaType::Jpeg(_) => 6,
+        MediaType::Gif(_) => 5,
+        MediaType::Latex(_) => 4,
+        MediaType::Markdown(_) => 3,
+        MediaType::Javascript(_) => 2,
         MediaType::Plain(_) => 1,
-        // All other media types are not supported in Zed at this time
         _ => 0,
     }
+}
+
+fn extract_sibling_visual_preview(
+    data: &Media,
+    metadata: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<SiblingVisualPreview> {
+    for media_type in &data.content {
+        if let MediaType::Svg(svg) = media_type {
+            let meta = ImageDisplayMetadata::from_jupyter_metadata(metadata, "image/svg+xml");
+            return Some(SiblingVisualPreview::Svg(svg.clone(), meta));
+        }
+    }
+    for media_type in &data.content {
+        match media_type {
+            MediaType::Png(b64) => {
+                let meta = ImageDisplayMetadata::from_jupyter_metadata(metadata, "image/png");
+                return Some(SiblingVisualPreview::RasterBase64(b64.clone(), meta));
+            }
+            MediaType::Jpeg(b64) => {
+                let meta = ImageDisplayMetadata::from_jupyter_metadata(metadata, "image/jpeg");
+                return Some(SiblingVisualPreview::RasterBase64(b64.clone(), meta));
+            }
+            MediaType::Gif(b64) => {
+                let meta = ImageDisplayMetadata::from_jupyter_metadata(metadata, "image/gif");
+                return Some(SiblingVisualPreview::RasterBase64(b64.clone(), meta));
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 pub(crate) trait OutputContent {
@@ -121,6 +170,18 @@ pub enum Output {
         content: Entity<ImageView>,
         display_id: Option<String>,
     },
+    Svg {
+        content: Entity<SvgView>,
+        display_id: Option<String>,
+    },
+    Html {
+        content: Entity<HtmlView>,
+        display_id: Option<String>,
+    },
+    Latex {
+        content: Entity<LatexView>,
+        display_id: Option<String>,
+    },
     ErrorOutput(ErrorView),
     Message(String),
     Table {
@@ -136,47 +197,6 @@ pub enum Output {
         display_id: Option<String>,
     },
     ClearOutputWaitMarker,
-}
-
-impl Output {
-    pub fn to_nbformat(&self, cx: &App) -> Option<nbformat::v4::Output> {
-        match self {
-            Output::Stream { content } => {
-                let text = content.read(cx).full_text(cx);
-                Some(nbformat::v4::Output::Stream {
-                    name: "stdout".to_string(),
-                    text: nbformat::v4::MultilineString(text),
-                })
-            }
-            Output::Plain { content, .. } => {
-                let text = content.read(cx).full_text(cx);
-                let mut data = jupyter_protocol::media::Media::default();
-                data.content.push(jupyter_protocol::MediaType::Plain(text));
-                Some(nbformat::v4::Output::DisplayData(
-                    nbformat::v4::DisplayData {
-                        data,
-                        metadata: serde_json::Map::new(),
-                    },
-                ))
-            }
-            Output::ErrorOutput(error_view) => {
-                let traceback_text = error_view.traceback.read(cx).full_text(cx);
-                let traceback_lines: Vec<String> =
-                    traceback_text.lines().map(|s| s.to_string()).collect();
-                Some(nbformat::v4::Output::Error(nbformat::v4::ErrorOutput {
-                    ename: error_view.ename.clone(),
-                    evalue: error_view.evalue.clone(),
-                    traceback: traceback_lines,
-                }))
-            }
-            Output::Image { .. }
-            | Output::Markdown { .. }
-            | Output::Table { .. }
-            | Output::Json { .. } => None,
-            Output::Message(_) => None,
-            Output::ClearOutputWaitMarker => None,
-        }
-    }
 }
 
 impl Output {
@@ -256,6 +276,9 @@ impl Output {
             Self::Markdown { content, .. } => Some(content.clone().into_any_element()),
             Self::Stream { content, .. } => Some(content.clone().into_any_element()),
             Self::Image { content, .. } => Some(content.clone().into_any_element()),
+            Self::Svg { content, .. } => Some(content.clone().into_any_element()),
+            Self::Html { content, .. } => Some(content.clone().into_any_element()),
+            Self::Latex { content, .. } => Some(content.clone().into_any_element()),
             Self::Message(message) => Some(div().child(message.clone()).into_any_element()),
             Self::Table { content, .. } => Some(content.clone().into_any_element()),
             Self::Json { content, .. } => Some(content.clone().into_any_element()),
@@ -304,6 +327,15 @@ impl Output {
                     Self::render_output_controls(content.clone(), workspace, window, cx)
                 }
                 Self::Image { content, .. } => {
+                    Self::render_output_controls(content.clone(), workspace, window, cx)
+                }
+                Self::Svg { content, .. } => {
+                    Self::render_output_controls(content.clone(), workspace, window, cx)
+                }
+                Self::Html { content, .. } => {
+                    Self::render_output_controls(content.clone(), workspace, window, cx)
+                }
+                Self::Latex { content, .. } => {
                     Self::render_output_controls(content.clone(), workspace, window, cx)
                 }
                 Self::Json { content, .. } => {
@@ -379,6 +411,9 @@ impl Output {
             Output::Plain { display_id, .. } => display_id.clone(),
             Output::Stream { .. } => None,
             Output::Image { display_id, .. } => display_id.clone(),
+            Output::Svg { display_id, .. } => display_id.clone(),
+            Output::Html { display_id, .. } => display_id.clone(),
+            Output::Latex { display_id, .. } => display_id.clone(),
             Output::ErrorOutput(_) => None,
             Output::Message(_) => None,
             Output::Table { display_id, .. } => display_id.clone(),
@@ -390,6 +425,16 @@ impl Output {
 
     pub fn new(
         data: &Media,
+        display_id: Option<String>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        Self::new_with_metadata(data, None, display_id, window, cx)
+    }
+
+    pub fn new_with_metadata(
+        data: &Media,
+        metadata: Option<&serde_json::Map<String, serde_json::Value>>,
         display_id: Option<String>,
         window: &mut Window,
         cx: &mut App,
@@ -413,30 +458,83 @@ impl Output {
                     display_id,
                 }
             }
-            Some(MediaType::Png(data)) | Some(MediaType::Jpeg(data)) => match ImageView::from(data)
-            {
-                Ok(view) => Output::Image {
-                    content: cx.new(|_| view),
-                    display_id,
-                },
-                Err(error) => Output::Message(format!("Failed to load image: {}", error)),
+            Some(MediaType::Latex(latex_text)) => Output::Latex {
+                content: cx.new(|_| LatexView::from(latex_text.clone())),
+                display_id,
             },
+            Some(MediaType::Svg(svg_text)) => {
+                let meta = ImageDisplayMetadata::from_jupyter_metadata(metadata, "image/svg+xml");
+                Output::Svg {
+                    content: cx.new(|cx| SvgView::new(svg_text.clone(), meta, window, cx)),
+                    display_id,
+                }
+            }
+            Some(MediaType::Png(b64)) => {
+                let meta = ImageDisplayMetadata::from_jupyter_metadata(metadata, "image/png");
+                Output::Image {
+                    content: cx.new(|cx| ImageView::from_base64_async(b64.clone(), meta, window, cx)),
+                    display_id,
+                }
+            }
+            Some(MediaType::Jpeg(b64)) => {
+                let meta = ImageDisplayMetadata::from_jupyter_metadata(metadata, "image/jpeg");
+                Output::Image {
+                    content: cx.new(|cx| ImageView::from_base64_async(b64.clone(), meta, window, cx)),
+                    display_id,
+                }
+            }
+            Some(MediaType::Gif(b64)) => {
+                let meta = ImageDisplayMetadata::from_jupyter_metadata(metadata, "image/gif");
+                Output::Image {
+                    content: cx.new(|cx| ImageView::from_base64_async(b64.clone(), meta, window, cx)),
+                    display_id,
+                }
+            }
             Some(MediaType::DataTable(data)) => Output::Table {
                 content: cx.new(|cx| TableView::new(data, window, cx)),
                 display_id,
             },
-            Some(MediaType::Html(html_content)) => match html::html_to_markdown(html_content) {
-                Ok(markdown_text) => {
-                    let content = cx.new(|cx| MarkdownView::from(markdown_text, cx));
-                    Output::Markdown {
-                        content,
-                        display_id,
-                    }
-                }
-                Err(_) => Output::Plain {
-                    content: cx.new(|cx| TerminalOutput::from(html_content, window, cx)),
+            Some(MediaType::Plotly(spec)) => {
+                let sibling_preview = extract_sibling_visual_preview(data, metadata);
+                Output::Html {
+                    content: cx
+                        .new(|cx| HtmlView::from_plotly(spec, sibling_preview, window, cx)),
                     display_id,
-                },
+                }
+            }
+            Some(
+                MediaType::VegaLiteV2(spec)
+                | MediaType::VegaLiteV3(spec)
+                | MediaType::VegaLiteV4(spec)
+                | MediaType::VegaLiteV5(spec)
+                | MediaType::VegaLiteV6(spec),
+            ) => {
+                let sibling_preview = extract_sibling_visual_preview(data, metadata);
+                Output::Html {
+                    content: cx
+                        .new(|cx| HtmlView::from_vega(spec, true, sibling_preview, window, cx)),
+                    display_id,
+                }
+            }
+            Some(MediaType::VegaV3(spec) | MediaType::VegaV4(spec) | MediaType::VegaV5(spec)) => {
+                let sibling_preview = extract_sibling_visual_preview(data, metadata);
+                Output::Html {
+                    content: cx
+                        .new(|cx| HtmlView::from_vega(spec, false, sibling_preview, window, cx)),
+                    display_id,
+                }
+            }
+            Some(MediaType::Html(html_content)) => {
+                let sibling_preview = extract_sibling_visual_preview(data, metadata);
+                Output::Html {
+                    content: cx
+                        .new(|cx| HtmlView::new(html_content.clone(), None, sibling_preview, window, cx)),
+                    display_id,
+                }
+            }
+            Some(MediaType::Javascript(js_code)) => Output::Html {
+                content: cx.new(|cx| HtmlView::from_javascript(js_code.clone(), window, cx)),
+                display_id,
             },
             // Any other media types are not supported
             _ => Output::Message("Unsupported media type".to_string()),
@@ -558,14 +656,16 @@ impl ExecutionView {
         cx: &mut Context<Self>,
     ) {
         let output: Output = match message {
-            JupyterMessageContent::ExecuteResult(result) => Output::new(
+            JupyterMessageContent::ExecuteResult(result) => Output::new_with_metadata(
                 &result.data,
+                Some(&result.metadata),
                 result.transient.as_ref().and_then(|t| t.display_id.clone()),
                 window,
                 cx,
             ),
-            JupyterMessageContent::DisplayData(result) => Output::new(
+            JupyterMessageContent::DisplayData(result) => Output::new_with_metadata(
                 &result.data,
+                Some(&result.metadata),
                 result.transient.as_ref().and_then(|t| t.display_id.clone()),
                 window,
                 cx,
@@ -854,36 +954,36 @@ mod tests {
     #[test]
     fn test_rank_mime_type_ordering() {
         let data_table = MediaType::DataTable(Box::default());
+        let plotly = MediaType::Plotly(serde_json::json!({}));
         let html = MediaType::Html(String::new());
+        let svg = MediaType::Svg(String::new());
         let json = MediaType::Json(serde_json::json!({}));
         let png = MediaType::Png(String::new());
         let jpeg = MediaType::Jpeg(String::new());
+        let gif = MediaType::Gif(String::new());
+        let latex = MediaType::Latex(String::new());
         let markdown = MediaType::Markdown(String::new());
+        let js = MediaType::Javascript(String::new());
         let plain = MediaType::Plain(String::new());
 
-        assert_eq!(rank_mime_type(&data_table), 7);
-        assert_eq!(rank_mime_type(&html), 6);
-        assert_eq!(rank_mime_type(&json), 5);
-        assert_eq!(rank_mime_type(&png), 4);
-        assert_eq!(rank_mime_type(&jpeg), 3);
-        assert_eq!(rank_mime_type(&markdown), 2);
-        assert_eq!(rank_mime_type(&plain), 1);
-
-        assert!(rank_mime_type(&data_table) > rank_mime_type(&html));
-        assert!(rank_mime_type(&html) > rank_mime_type(&json));
+        assert!(rank_mime_type(&data_table) > rank_mime_type(&plotly));
+        assert!(rank_mime_type(&plotly) > rank_mime_type(&html));
+        assert!(rank_mime_type(&html) > rank_mime_type(&svg));
+        assert!(rank_mime_type(&svg) > rank_mime_type(&json));
         assert!(rank_mime_type(&json) > rank_mime_type(&png));
         assert!(rank_mime_type(&png) > rank_mime_type(&jpeg));
-        assert!(rank_mime_type(&jpeg) > rank_mime_type(&markdown));
-        assert!(rank_mime_type(&markdown) > rank_mime_type(&plain));
+        assert!(rank_mime_type(&jpeg) > rank_mime_type(&gif));
+        assert!(rank_mime_type(&gif) > rank_mime_type(&latex));
+        assert!(rank_mime_type(&latex) > rank_mime_type(&markdown));
+        assert!(rank_mime_type(&markdown) > rank_mime_type(&js));
+        assert!(rank_mime_type(&js) > rank_mime_type(&plain));
+        assert_eq!(rank_mime_type(&plain), 1);
     }
 
     #[test]
     fn test_rank_mime_type_unsupported_returns_zero() {
-        let svg = MediaType::Svg(String::new());
-        let latex = MediaType::Latex(String::new());
-
-        assert_eq!(rank_mime_type(&svg), 0);
-        assert_eq!(rank_mime_type(&latex), 0);
+        let unknown = MediaType::Other(("application/x-unknown".to_string(), serde_json::json!({})));
+        assert_eq!(rank_mime_type(&unknown), 0);
     }
 
     async fn init_test(
@@ -1283,5 +1383,80 @@ mod tests {
                 "pending_input should be cleared when kernel goes idle"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_output_new_renders_svg_latex_and_interactive_html(cx: &mut TestAppContext) {
+        let (mut cx, _workspace) = init_test(cx).await;
+
+        // SVG output via GPUI SvgRenderer
+        let svg_media = Media::new(vec![
+            MediaType::Svg(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="80" height="40" fill="red"/></svg>"#
+                    .to_string(),
+            ),
+            MediaType::Plain("<Figure size 80x40>".to_string()),
+        ]);
+        let svg_output = cx.update(|window, cx| Output::new(&svg_media, None, window, cx));
+        assert!(matches!(svg_output, Output::Svg { .. }));
+
+        // LaTeX output
+        let latex_media = Media::new(vec![
+            MediaType::Latex(r"$$\alpha + \beta = \gamma$$".to_string()),
+            MediaType::Plain("alpha + beta = gamma".to_string()),
+        ]);
+        let latex_output = cx.update(|window, cx| Output::new(&latex_media, None, window, cx));
+        match latex_output {
+            Output::Latex { content, .. } => {
+                cx.update(|_, cx| {
+                    assert_eq!(content.read(cx).rendered_text(), "α + β = γ");
+                });
+            }
+            _ => panic!("expected Output::Latex"),
+        }
+
+        // Interactive Plotato/Plotly HTML with sibling SVG preview
+        let html_media = Media::new(vec![
+            MediaType::Html(
+                r#"<div data-plotato="1"><h1>Signal</h1><script>renderPlot()</script></div>"#
+                    .to_string(),
+            ),
+            MediaType::Svg(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><circle cx="20" cy="20" r="10"/></svg>"#
+                    .to_string(),
+            ),
+        ]);
+        let html_output = cx.update(|window, cx| Output::new(&html_media, None, window, cx));
+        match html_output {
+            Output::Html { content, .. } => {
+                cx.update(|_, cx| {
+                    let view = content.read(cx);
+                    assert_eq!(
+                        view.interactive_kind(),
+                        Some(html::InteractiveHtmlKind::Plotato)
+                    );
+                    assert!(view.has_inline_visual());
+                });
+            }
+            _ => panic!("expected Output::Html"),
+        }
+
+        // Plotly JSON MIME type
+        let plotly_media = Media::new(vec![MediaType::Plotly(serde_json::json!({
+            "data": [{"x": [1, 2], "y": [3, 4], "type": "scatter"}],
+            "layout": {"title": "Spectrum"}
+        }))]);
+        let plotly_output = cx.update(|window, cx| Output::new(&plotly_media, None, window, cx));
+        match plotly_output {
+            Output::Html { content, .. } => {
+                cx.update(|_, cx| {
+                    assert_eq!(
+                        content.read(cx).interactive_kind(),
+                        Some(html::InteractiveHtmlKind::Plotly)
+                    );
+                });
+            }
+            _ => panic!("expected Output::Html for Plotly"),
+        }
     }
 }
