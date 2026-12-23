@@ -18341,12 +18341,20 @@ dependencies = [
 name = "svg_preview"
 version = "0.1.0"
 dependencies = [
+ "editor",
  "file_icons",
+ "fs",
  "gpui",
  "language",
+ "menu",
  "multi_buffer",
  "project",
+ "serde_json",
+ "settings",
+ "theme",
+ "theme_settings",
  "ui",
+ "util",
  "workspace",
  "zed_actions",
 ]

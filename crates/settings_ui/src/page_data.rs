@@ -11157,7 +11157,7 @@ fn language_settings_data() -> Box<[SettingsPageItem]> {
         ]
     }
 
-    fn global_only_miscellaneous_sub_section() -> [SettingsPageItem; 4] {
+    fn global_only_miscellaneous_sub_section() -> [SettingsPageItem; 6] {
         [
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Image Viewer",
@@ -11173,6 +11173,52 @@ fn language_settings_data() -> Box<[SettingsPageItem]> {
                     },
                     write: |settings_content, value, _| {
                         settings_content.image_viewer.get_or_insert_default().unit = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Open SVG Files in Preview",
+                description: "Whether to automatically open SVG files in the native SVG preview.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("svg_preview.open_svg_files_in_preview"),
+                    pick: |settings_content| {
+                        settings_content
+                            .svg_preview
+                            .as_ref()?
+                            .open_svg_files_in_preview
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .svg_preview
+                            .get_or_insert_default()
+                            .open_svg_files_in_preview = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "SVG Preview Background",
+                description: "The default background behind rendered SVG graphics.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("svg_preview.default_background"),
+                    pick: |settings_content| {
+                        settings_content
+                            .svg_preview
+                            .as_ref()?
+                            .default_background
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .svg_preview
+                            .get_or_insert_default()
+                            .default_background = value;
                     },
                 }),
                 metadata: None,
