@@ -1,6 +1,8 @@
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, ensure};
 use collections::{HashMap, HashSet};
@@ -24,6 +26,7 @@ use gpui::{
     actions, canvas, div, img, point, px,
 };
 use language::{Bias, Point};
+use lru::LruCache;
 use parking_lot::Mutex;
 use project::Project;
 use smallvec::smallvec;
@@ -45,14 +48,475 @@ use crate::registry::{
 const PAGE_GAP_PX: f32 = 16.0;
 const PAGE_TOP_PADDING_PX: f32 = 16.0;
 const DEFAULT_DPI: f32 = 144.0;
-const TILE_OVERSCAN_PAGES: u32 = 2;
-const TILE_EVICT_MARGIN_PAGES: u32 = 8;
+const MIN_ZOOM: f32 = 0.25;
+const MAX_ZOOM: f32 = 4.0;
+const ZOOM_STEP_BUTTON: f32 = 0.25;
+const ZOOM_STEP_WHEEL: f32 = 0.125;
+const ZOOM_SETTLE_DEBOUNCE_MS: u64 = 120;
+const TILE_OVERSCAN_PAGES: usize = 2;
 const MAX_TILES_PER_REQUEST: usize = 8;
+const HOST_TILE_CACHE_MAX_ENTRIES: usize = 36;
+const HOST_TILE_CACHE_MAX_BYTES: usize = 192 * 1024 * 1024;
 
 actions!(
     extension_views,
     [ZoomIn, ZoomOut, FitWidth, NextPage, PrevPage, Reload]
 );
+
+pub(crate) fn quantize_dpi(dpi: f32) -> u32 {
+    if dpi.is_finite() && dpi > 0.0 {
+        dpi.round().max(1.0) as u32
+    } else {
+        DEFAULT_DPI as u32
+    }
+}
+
+pub(crate) fn compute_anchored_zoom_scroll(
+    old_offset_x: f32,
+    old_offset_y: f32,
+    viewport_height: f32,
+    old_zoom: f32,
+    new_zoom: f32,
+) -> (f32, f32) {
+    let effective_height = if viewport_height > 1.0 {
+        viewport_height
+    } else {
+        800.0
+    };
+    let ratio = new_zoom / old_zoom.max(0.01);
+    let old_scroll_top = (-old_offset_y).max(0.0);
+    let center_y = old_scroll_top + effective_height * 0.5;
+    let new_scroll_top = (center_y * ratio - effective_height * 0.5).max(0.0);
+    let new_offset_x = old_offset_x * ratio;
+    (new_offset_x, -new_scroll_top)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct VirtualizedWindow {
+    pub first_visible_index: usize,
+    pub last_visible_index: usize,
+    pub render_start: usize,
+    pub render_end: usize,
+    pub top_spacer_px: f32,
+    pub bottom_spacer_px: f32,
+}
+
+/// Precomputed page geometry index providing O(1) offset lookup, O(log N) viewport
+/// windowing, and subpixel-exact virtualized spacer dimensions.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct PageLayoutIndex {
+    pages: Vec<PageDimensions>,
+    cumulative_height_pt: Vec<f64>,
+    page_num_to_index: HashMap<u32, usize>,
+    total_height_pt: f64,
+}
+
+impl PageLayoutIndex {
+    pub(crate) fn set_pages(&mut self, pages: Vec<PageDimensions>) {
+        self.cumulative_height_pt.clear();
+        self.cumulative_height_pt.reserve(pages.len());
+        self.page_num_to_index.clear();
+        let mut running_pt = 0.0f64;
+        for (index, page) in pages.iter().enumerate() {
+            self.cumulative_height_pt.push(running_pt);
+            self.page_num_to_index.insert(page.page, index);
+            running_pt += page.height_pt as f64;
+        }
+        self.total_height_pt = running_pt;
+        self.pages = pages;
+    }
+
+    pub(crate) fn pages(&self) -> &[PageDimensions] {
+        &self.pages
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.pages.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
+    pub(crate) fn top_px_for_index(&self, index: usize, zoom: f32) -> f32 {
+        (PAGE_TOP_PADDING_PX as f64
+            + self.cumulative_height_pt[index] * (zoom as f64)
+            + (index as f64) * (PAGE_GAP_PX as f64)) as f32
+    }
+
+    pub(crate) fn bottom_px_for_index(&self, index: usize, zoom: f32) -> f32 {
+        self.top_px_for_index(index, zoom) + self.pages[index].height_pt * zoom
+    }
+
+    pub(crate) fn page_y_offset(&self, target_page: u32, zoom: f32) -> f32 {
+        if let Some(&index) = self.page_num_to_index.get(&target_page) {
+            return self.top_px_for_index(index, zoom);
+        }
+        if self.pages.is_empty() {
+            PAGE_TOP_PADDING_PX
+        } else {
+            (PAGE_TOP_PADDING_PX as f64
+                + self.total_height_pt * (zoom as f64)
+                + (self.pages.len() as f64) * (PAGE_GAP_PX as f64)) as f32
+        }
+    }
+
+    pub(crate) fn visible_index_range(
+        &self,
+        scroll_top: f32,
+        viewport_height: f32,
+        zoom: f32,
+    ) -> Option<(usize, usize)> {
+        let count = self.pages.len();
+        if count == 0 {
+            return None;
+        }
+        let effective_height = if viewport_height > 1.0 {
+            viewport_height
+        } else {
+            800.0
+        };
+        let scroll_bottom = scroll_top + effective_height;
+
+        // Binary search for the first page whose bottom >= scroll_top.
+        let mut lo = 0usize;
+        let mut hi = count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.bottom_px_for_index(mid, zoom) < scroll_top {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let first_visible = lo;
+
+        if first_visible >= count {
+            return Some((count - 1, count - 1));
+        }
+
+        // Binary search for the first page whose top > scroll_bottom.
+        let mut lo_end = first_visible;
+        let mut hi_end = count;
+        while lo_end < hi_end {
+            let mid = lo_end + (hi_end - lo_end) / 2;
+            if self.top_px_for_index(mid, zoom) <= scroll_bottom {
+                lo_end = mid + 1;
+            } else {
+                hi_end = mid;
+            }
+        }
+
+        if lo_end == first_visible {
+            // Viewport fell in the gap between pages; anchor to the nearest visible edge.
+            let edge = if scroll_top <= PAGE_TOP_PADDING_PX {
+                0
+            } else {
+                first_visible.min(count - 1)
+            };
+            Some((edge, edge))
+        } else {
+            Some((first_visible, lo_end - 1))
+        }
+    }
+
+    pub(crate) fn virtualized_window(
+        &self,
+        scroll_top: f32,
+        viewport_height: f32,
+        zoom: f32,
+        overscan: usize,
+    ) -> Option<VirtualizedWindow> {
+        let (first_visible_index, last_visible_index) =
+            self.visible_index_range(scroll_top, viewport_height, zoom)?;
+        let count = self.pages.len();
+        let render_start = first_visible_index.saturating_sub(overscan);
+        let render_end = (last_visible_index + overscan).min(count - 1);
+
+        // Flex column `.gap(PAGE_GAP_PX)` adds one gap between the top spacer and `render_start`,
+        // so the top spacer height omits that trailing gap to keep page Y offsets subpixel-exact.
+        let top_spacer_px = if render_start > 0 {
+            (self.cumulative_height_pt[render_start] * (zoom as f64)
+                + ((render_start - 1) as f64) * (PAGE_GAP_PX as f64)) as f32
+        } else {
+            0.0
+        };
+
+        let bottom_spacer_px = if render_end + 1 < count {
+            let skipped_count = count - 1 - render_end;
+            let rendered_end_bottom_pt =
+                self.cumulative_height_pt[render_end] + (self.pages[render_end].height_pt as f64);
+            let skipped_height_pt = (self.total_height_pt - rendered_end_bottom_pt).max(0.0);
+            (skipped_height_pt * (zoom as f64)
+                + ((skipped_count - 1) as f64) * (PAGE_GAP_PX as f64)) as f32
+        } else {
+            0.0
+        };
+
+        Some(VirtualizedWindow {
+            first_visible_index,
+            last_visible_index,
+            render_start,
+            render_end,
+            top_spacer_px,
+            bottom_spacer_px,
+        })
+    }
+
+    /// Returns page numbers ordered with visible pages first, followed by
+    /// alternating forward/backward overscan prefetch pages.
+    pub(crate) fn prioritized_request_pages(
+        &self,
+        first_visible_index: usize,
+        last_visible_index: usize,
+        overscan: usize,
+    ) -> Vec<u32> {
+        let count = self.pages.len();
+        if count == 0 {
+            return Vec::new();
+        }
+        let first = first_visible_index.min(count - 1);
+        let last = last_visible_index.min(count - 1);
+        let mut ordered = Vec::with_capacity((last - first + 1) + overscan * 2);
+
+        for index in first..=last {
+            ordered.push(self.pages[index].page);
+        }
+        for delta in 1..=overscan {
+            if let Some(next_index) = last.checked_add(delta)
+                && next_index < count
+            {
+                ordered.push(self.pages[next_index].page);
+            }
+            if let Some(prev_index) = first.checked_sub(delta) {
+                ordered.push(self.pages[prev_index].page);
+            }
+        }
+        ordered
+    }
+
+    pub(crate) fn fit_width_scale(
+        &self,
+        viewport_width_px: f32,
+        active_index: usize,
+    ) -> Option<f32> {
+        if viewport_width_px <= 0.0 {
+            return None;
+        }
+        let page_dim = self
+            .pages
+            .get(active_index)
+            .or_else(|| self.pages.first())?;
+        if page_dim.width_pt <= 0.0 {
+            return None;
+        }
+        Some(((viewport_width_px - 32.0).max(100.0) / page_dim.width_pt).clamp(MIN_ZOOM, MAX_ZOOM))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct HostTileKey {
+    pub page: u32,
+    pub dpi_key: u32,
+}
+
+struct HostTileEntry<T> {
+    value: T,
+    document_epoch: u64,
+    byte_size: usize,
+}
+
+/// Bounded LRU GPU texture cache keyed by `(page, dpi_key)` with fallback
+/// selection across DPI levels and reload epochs so pages never flash blank
+/// during interactive zoom or live reload.
+pub(crate) struct HostTileCache<T> {
+    entries: LruCache<HostTileKey, HostTileEntry<T>>,
+    page_dpis: HashMap<u32, Vec<u32>>,
+    max_bytes: usize,
+    total_bytes: usize,
+}
+
+impl<T> HostTileCache<T> {
+    pub(crate) fn new(max_entries: usize, max_bytes: usize) -> Self {
+        let capacity = NonZeroUsize::new(max_entries.max(1)).unwrap_or(NonZeroUsize::MIN);
+        Self {
+            entries: LruCache::new(capacity),
+            page_dpis: HashMap::default(),
+            max_bytes: max_bytes.max(1),
+            total_bytes: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    fn remove_page_dpi_index(&mut self, key: HostTileKey) {
+        if let Some(dpis) = self.page_dpis.get_mut(&key.page) {
+            dpis.retain(|&dpi| dpi != key.dpi_key);
+            if dpis.is_empty() {
+                self.page_dpis.remove(&key.page);
+            }
+        }
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        page: u32,
+        dpi: f32,
+        document_epoch: u64,
+        byte_size: usize,
+        value: T,
+    ) -> Vec<T> {
+        let dpi_key = quantize_dpi(dpi);
+        let key = HostTileKey { page, dpi_key };
+        let mut evicted = Vec::new();
+
+        if let Some(previous) = self.entries.pop(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(previous.byte_size);
+            self.remove_page_dpi_index(key);
+            evicted.push(previous.value);
+        }
+
+        while self.total_bytes.saturating_add(byte_size) > self.max_bytes && !self.entries.is_empty()
+        {
+            if let Some((evicted_key, evicted_entry)) = self.entries.pop_lru() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted_entry.byte_size);
+                self.remove_page_dpi_index(evicted_key);
+                evicted.push(evicted_entry.value);
+            }
+        }
+
+        if let Some((evicted_key, evicted_entry)) = self.entries.push(
+            key,
+            HostTileEntry {
+                value,
+                document_epoch,
+                byte_size,
+            },
+        ) {
+            self.total_bytes = self.total_bytes.saturating_sub(evicted_entry.byte_size);
+            self.remove_page_dpi_index(evicted_key);
+            evicted.push(evicted_entry.value);
+        }
+
+        self.total_bytes = self.total_bytes.saturating_add(byte_size);
+        let dpis = self.page_dpis.entry(page).or_default();
+        if !dpis.contains(&dpi_key) {
+            dpis.push(dpi_key);
+        }
+        evicted
+    }
+
+    pub(crate) fn has_fresh_exact(&self, page: u32, target_dpi: f32, current_epoch: u64) -> bool {
+        let key = HostTileKey {
+            page,
+            dpi_key: quantize_dpi(target_dpi),
+        };
+        self.entries
+            .peek(&key)
+            .is_some_and(|entry| entry.document_epoch == current_epoch)
+    }
+
+    pub(crate) fn has_any_for_page(&self, page: u32) -> bool {
+        self.page_dpis
+            .get(&page)
+            .is_some_and(|dpis| !dpis.is_empty())
+    }
+
+    /// Returns the best cached tile for `page` along with whether it is an exact,
+    /// current-epoch DPI match. Marks the chosen entry as most-recently used.
+    pub(crate) fn best_for_page(
+        &mut self,
+        page: u32,
+        target_dpi: f32,
+        current_epoch: u64,
+    ) -> Option<(&T, bool)> {
+        let target_dpi_key = quantize_dpi(target_dpi);
+        let exact_key = HostTileKey {
+            page,
+            dpi_key: target_dpi_key,
+        };
+        if self
+            .entries
+            .peek(&exact_key)
+            .is_some_and(|entry| entry.document_epoch == current_epoch)
+        {
+            return self
+                .entries
+                .get(&exact_key)
+                .map(|entry| (&entry.value, true));
+        }
+
+        let dpis = self.page_dpis.get(&page)?;
+        let mut best_key: Option<(HostTileKey, bool, u32, bool)> = None;
+        for &dpi_key in dpis {
+            let candidate_key = HostTileKey { page, dpi_key };
+            let Some(entry) = self.entries.peek(&candidate_key) else {
+                continue;
+            };
+            let is_current_epoch = entry.document_epoch == current_epoch;
+            let distance = dpi_key.abs_diff(target_dpi_key);
+            let is_higher_or_equal = dpi_key >= target_dpi_key;
+
+            let is_better = match best_key {
+                None => true,
+                Some((_, best_epoch, best_dist, best_higher)) => {
+                    (is_current_epoch && !best_epoch)
+                        || (is_current_epoch == best_epoch
+                            && (distance < best_dist
+                                || (distance == best_dist && is_higher_or_equal && !best_higher)))
+                }
+            };
+            if is_better {
+                best_key = Some((candidate_key, is_current_epoch, distance, is_higher_or_equal));
+            }
+        }
+
+        let (chosen_key, _, _, _) = best_key?;
+        self.entries
+            .get(&chosen_key)
+            .map(|entry| (&entry.value, false))
+    }
+
+    pub(crate) fn retain_pages(&mut self, valid_pages: &HashSet<u32>) -> Vec<T> {
+        let obsolete_keys: Vec<HostTileKey> = self
+            .entries
+            .iter()
+            .map(|(key, _)| *key)
+            .filter(|key| !valid_pages.contains(&key.page))
+            .collect();
+        let mut evicted = Vec::with_capacity(obsolete_keys.len());
+        for key in obsolete_keys {
+            if let Some(entry) = self.entries.pop(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.byte_size);
+                self.remove_page_dpi_index(key);
+                evicted.push(entry.value);
+            }
+        }
+        evicted
+    }
+
+    pub(crate) fn clear(&mut self) -> Vec<T> {
+        let mut evicted = Vec::with_capacity(self.entries.len());
+        while let Some((_, entry)) = self.entries.pop_lru() {
+            evicted.push(entry.value);
+        }
+        self.page_dpis.clear();
+        self.total_bytes = 0;
+        evicted
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtensionViewEvent {
@@ -80,18 +544,21 @@ pub struct ExtensionViewItem {
     scroll_handle: ScrollHandle,
     zoom: f32,
     pending_zoom_actions: Arc<AtomicU32>,
+    zoom_debounce_task: Option<Task<()>>,
     toolbar: Option<UiNode>,
     sidebar: Option<UiNode>,
     text_inputs: HashMap<String, Entity<Editor>>,
     status: Option<(String, UiTone)>,
-    pages: Vec<PageDimensions>,
-    tiles: HashMap<u32, Arc<RenderImage>>,
-    tile_generation: u64,
+    page_layout: PageLayoutIndex,
+    tile_cache: HostTileCache<Arc<RenderImage>>,
+    document_epoch: u64,
+    decode_generation: u64,
     overlays: HashMap<u32, PageOverlays>,
     page_bounds: Arc<Mutex<HashMap<u32, Bounds<Pixels>>>>,
     last_viewport_size: Arc<Mutex<(f32, f32)>>,
-    last_requested_range: Option<(u32, u32)>,
-    in_flight_pages: HashSet<u32>,
+    last_request_signature: Option<(usize, usize, u32, u64)>,
+    last_visible_indices: Option<(usize, usize)>,
+    in_flight_requests: HashMap<u32, (u32, u64)>,
     _sidecar: Option<SidecarProcess>,
     sidecar_client: Option<SidecarClient>,
     _tasks: Vec<Task<()>>,
@@ -146,18 +613,24 @@ impl ExtensionViewItem {
             scroll_handle: ScrollHandle::new(),
             zoom: 1.0,
             pending_zoom_actions: Arc::new(AtomicU32::new(1)),
+            zoom_debounce_task: None,
             toolbar: None,
             sidebar: None,
             text_inputs: HashMap::default(),
             status: None,
-            pages: Vec::new(),
-            tiles: HashMap::default(),
-            tile_generation: 0,
+            page_layout: PageLayoutIndex::default(),
+            tile_cache: HostTileCache::new(
+                HOST_TILE_CACHE_MAX_ENTRIES,
+                HOST_TILE_CACHE_MAX_BYTES,
+            ),
+            document_epoch: 0,
+            decode_generation: 0,
             overlays: HashMap::default(),
             page_bounds: Arc::new(Mutex::new(HashMap::default())),
             last_viewport_size: Arc::new(Mutex::new((0.0, 0.0))),
-            last_requested_range: None,
-            in_flight_pages: HashSet::default(),
+            last_request_signature: None,
+            last_visible_indices: None,
+            in_flight_requests: HashMap::default(),
             _sidecar: None,
             sidecar_client: None,
             _tasks: Vec::new(),
@@ -212,18 +685,24 @@ impl ExtensionViewItem {
                 scroll_handle: ScrollHandle::new(),
                 zoom: 1.0,
                 pending_zoom_actions: Arc::new(AtomicU32::new(1)),
+                zoom_debounce_task: None,
                 toolbar: None,
                 sidebar: None,
                 text_inputs: HashMap::default(),
                 status: None,
-                pages: Vec::new(),
-                tiles: HashMap::default(),
-                tile_generation: 0,
+                page_layout: PageLayoutIndex::default(),
+                tile_cache: HostTileCache::new(
+                    HOST_TILE_CACHE_MAX_ENTRIES,
+                    HOST_TILE_CACHE_MAX_BYTES,
+                ),
+                document_epoch: 0,
+                decode_generation: 0,
                 overlays: HashMap::default(),
                 page_bounds: Arc::new(Mutex::new(HashMap::default())),
                 last_viewport_size: Arc::new(Mutex::new((0.0, 0.0))),
-                last_requested_range: None,
-                in_flight_pages: HashSet::default(),
+                last_request_signature: None,
+                last_visible_indices: None,
+                in_flight_requests: HashMap::default(),
                 _sidecar: None,
                 sidecar_client: None,
                 _tasks: Vec::new(),
@@ -340,7 +819,9 @@ impl ExtensionViewItem {
     ) {
         match event {
             ExtensionDocumentEvent::FileChanged => {
-                self.tile_generation = self.tile_generation.wrapping_add(1);
+                self.document_epoch = self.document_epoch.wrapping_add(1);
+                self.in_flight_requests.clear();
+                self.last_request_signature = None;
                 self.send_view_event(&ViewEvent::Reload, window, cx);
             }
             ExtensionDocumentEvent::TitleChanged => {
@@ -487,9 +968,10 @@ impl ExtensionViewItem {
     fn on_sidecar_disconnected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sidecar_client = None;
         self._sidecar = None;
-        self.in_flight_pages.clear();
-        self.last_requested_range = None;
-        self.tile_generation = self.tile_generation.wrapping_add(1);
+        self.zoom_debounce_task = None;
+        self.in_flight_requests.clear();
+        self.last_request_signature = None;
+        self.decode_generation = self.decode_generation.wrapping_add(1);
         let msg = format!(
             "Sidecar process for '{}' exited unexpectedly. Click Reload to restart.",
             self.registered_view.view_id
@@ -506,17 +988,140 @@ impl ExtensionViewItem {
     }
 
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.tile_generation = self.tile_generation.wrapping_add(1);
+        self.document_epoch = self.document_epoch.wrapping_add(1);
+        self.in_flight_requests.clear();
+        self.last_request_signature = None;
         if self.registered_view.sidecar_entry.is_some()
             && self.sidecar_client.as_ref().is_none_or(|c| c.is_closed())
         {
             self.status = Some(("Restarting sidecar…".to_string(), UiTone::Muted));
-            self.in_flight_pages.clear();
-            self.last_requested_range = None;
+            self.decode_generation = self.decode_generation.wrapping_add(1);
             self.start_sidecar(window, cx);
             cx.notify();
         } else {
             self.send_view_event(&ViewEvent::Reload, window, cx);
+        }
+    }
+
+    fn drop_evicted_images(evicted: Vec<Arc<RenderImage>>, window: &mut Window) {
+        for image in evicted {
+            window.drop_image(image).log_err();
+        }
+    }
+
+    fn current_scroll_top(&self) -> f32 {
+        (-f32::from(self.scroll_handle.offset().y)).max(0.0)
+    }
+
+    fn current_viewport_height(&self) -> f32 {
+        let raw_height = self.last_viewport_size.lock().1;
+        if raw_height > 1.0 { raw_height } else { 800.0 }
+    }
+
+    fn apply_interactive_zoom(
+        &mut self,
+        next_zoom: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped_zoom = next_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        if (clamped_zoom - self.zoom).abs() < 0.001 {
+            return;
+        }
+
+        let old_offset = self.scroll_handle.offset();
+        let (new_offset_x, new_offset_y) = compute_anchored_zoom_scroll(
+            f32::from(old_offset.x),
+            f32::from(old_offset.y),
+            self.current_viewport_height(),
+            self.zoom,
+            clamped_zoom,
+        );
+        self.zoom = clamped_zoom;
+        self.scroll_handle
+            .set_offset(point(px(new_offset_x), px(new_offset_y)));
+        self.last_request_signature = None;
+        cx.notify();
+
+        // Debounce crisp re-rasterization so intermediate scroll/pinch zoom steps
+        // rescale existing GPU textures smoothly at 60/120fps without flooding the sidecar.
+        let settled_zoom = self.zoom;
+        self.zoom_debounce_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(ZOOM_SETTLE_DEBOUNCE_MS))
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.zoom_debounce_task = None;
+                view.commit_settled_zoom(settled_zoom, window, cx);
+            });
+        }));
+    }
+
+    fn commit_settled_zoom(
+        &mut self,
+        settled_zoom: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.in_flight_requests.clear();
+        self.last_request_signature = None;
+        self.send_view_event(
+            &ViewEvent::Zoom {
+                scale: settled_zoom,
+            },
+            window,
+            cx,
+        );
+        self.request_visible_tiles(window, true, cx);
+    }
+
+    fn handle_zoom_ui_action(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match id {
+            "zoom_in" => {
+                let target = ((self.zoom / ZOOM_STEP_BUTTON).round() + 1.0) * ZOOM_STEP_BUTTON;
+                self.apply_interactive_zoom(target, window, cx);
+            }
+            "zoom_out" => {
+                let target = ((self.zoom / ZOOM_STEP_BUTTON).round() - 1.0) * ZOOM_STEP_BUTTON;
+                self.apply_interactive_zoom(target, window, cx);
+            }
+            "fit_width" => {
+                let viewport_width = self.last_viewport_size.lock().0;
+                let active_index = self
+                    .page_layout
+                    .visible_index_range(
+                        self.current_scroll_top(),
+                        self.current_viewport_height(),
+                        self.zoom,
+                    )
+                    .map(|(first, _)| first)
+                    .unwrap_or(0);
+                if let Some(target_zoom) = self
+                    .page_layout
+                    .fit_width_scale(viewport_width, active_index)
+                {
+                    self.apply_interactive_zoom(target_zoom, window, cx);
+                } else {
+                    self.send_view_event(
+                        &ViewEvent::UiAction {
+                            id: id.to_owned(),
+                            value: None,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            }
+            _ => {
+                self.send_view_event(
+                    &ViewEvent::UiAction {
+                        id: id.to_owned(),
+                        value: None,
+                    },
+                    window,
+                    cx,
+                );
+            }
         }
     }
 
@@ -629,87 +1234,117 @@ impl ExtensionViewItem {
                 preserve_scroll,
             } => {
                 let saved_offset = self.scroll_handle.offset();
-                let shrank = pages.len() < self.pages.len();
-                let dimensions_changed = self.pages != pages;
-                if shrank {
-                    let valid_pages: HashSet<u32> = pages.iter().map(|p| p.page).collect();
-                    let obsolete_tile_pages: Vec<u32> = self
-                        .tiles
-                        .keys()
-                        .copied()
-                        .filter(|page| !valid_pages.contains(page))
-                        .collect();
-                    for page in obsolete_tile_pages {
-                        if let Some(image) = self.tiles.remove(&page) {
-                            window.drop_image(image).log_err();
-                        }
+                let shrank = pages.len() < self.page_layout.len();
+                let dimensions_changed = self.page_layout.pages() != pages.as_slice();
+                if !preserve_scroll {
+                    self.document_epoch = self.document_epoch.wrapping_add(1);
+                    self.decode_generation = self.decode_generation.wrapping_add(1);
+                    let evicted = self.tile_cache.clear();
+                    Self::drop_evicted_images(evicted, window);
+                    self.overlays.clear();
+                    self.page_bounds.lock().clear();
+                    self.in_flight_requests.clear();
+                } else {
+                    self.document_epoch = self.document_epoch.wrapping_add(1);
+                    self.in_flight_requests.clear();
+                    if shrank {
+                        let valid_pages: HashSet<u32> = pages.iter().map(|p| p.page).collect();
+                        let evicted = self.tile_cache.retain_pages(&valid_pages);
+                        Self::drop_evicted_images(evicted, window);
+                        self.overlays.retain(|page, _| valid_pages.contains(page));
+                        self.page_bounds
+                            .lock()
+                            .retain(|page, _| valid_pages.contains(page));
                     }
-                    self.overlays.retain(|page, _| valid_pages.contains(page));
-                    self.page_bounds
-                        .lock()
-                        .retain(|page, _| valid_pages.contains(page));
-                    self.in_flight_pages
-                        .retain(|page| valid_pages.contains(page));
-                }
-                if shrank || !preserve_scroll {
-                    self.tile_generation = self.tile_generation.wrapping_add(1);
                 }
                 if dimensions_changed {
-                    self.pages = pages;
+                    self.page_layout.set_pages(pages);
                 }
-                self.last_requested_range = None;
+                self.last_request_signature = None;
                 if preserve_scroll {
                     self.scroll_handle.set_offset(saved_offset);
                 } else {
                     self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
-                    self.in_flight_pages.clear();
                 }
-                self.request_visible_tiles_and_evict(window, true, cx);
+                self.request_visible_tiles(window, true, cx);
                 if dimensions_changed || !preserve_scroll {
                     cx.notify();
                 }
             }
             HostCommand::SetTile { page, dpi, tile } => {
-                self.in_flight_pages.remove(&page);
-                if dpi > 0.0 {
-                    let next_zoom = (dpi / DEFAULT_DPI).clamp(0.25, 4.0);
+                let tile_dpi = if dpi.is_finite() && dpi > 0.0 {
+                    dpi
+                } else {
+                    DEFAULT_DPI * self.zoom
+                };
+                let tile_dpi_key = quantize_dpi(tile_dpi);
+                let tile_epoch = self.document_epoch;
+                if self
+                    .in_flight_requests
+                    .get(&page)
+                    .is_some_and(|&(req_dpi, req_epoch)| {
+                        req_dpi == tile_dpi_key && req_epoch == tile_epoch
+                    })
+                {
+                    self.in_flight_requests.remove(&page);
+                }
+
+                if dpi.is_finite() && dpi > 0.0 {
+                    let next_zoom = (dpi / DEFAULT_DPI).clamp(MIN_ZOOM, MAX_ZOOM);
                     if (next_zoom - self.zoom).abs() > 0.005 {
                         let pending = self.pending_zoom_actions.load(Ordering::Relaxed);
-                        if pending == 0 && !self.tiles.is_empty() {
-                            // Discard stale tile from an older zoom level so it cannot
-                            // snap self.zoom back or invalidate newer in-flight decodes.
-                            return;
+                        if self.zoom_debounce_task.is_some()
+                            || (pending == 0 && !self.tile_cache.is_empty())
+                        {
+                            // Keep interactive zoom smooth: never let an older-DPI tile
+                            // snap `self.zoom` back. Still discard decode if a crisp tile
+                            // at the current DPI already exists.
+                            if self
+                                .tile_cache
+                                .has_fresh_exact(page, DEFAULT_DPI * self.zoom, tile_epoch)
+                            {
+                                return;
+                            }
+                        } else {
+                            if pending > 0 {
+                                self.pending_zoom_actions
+                                    .store(pending - 1, Ordering::Relaxed);
+                            }
+                            let old_offset = self.scroll_handle.offset();
+                            let (new_x, new_y) = compute_anchored_zoom_scroll(
+                                f32::from(old_offset.x),
+                                f32::from(old_offset.y),
+                                self.current_viewport_height(),
+                                self.zoom,
+                                next_zoom,
+                            );
+                            self.zoom = next_zoom;
+                            self.scroll_handle.set_offset(point(px(new_x), px(new_y)));
+                            self.last_request_signature = None;
+                            self.in_flight_requests.clear();
                         }
-                        if pending > 0 {
-                            self.pending_zoom_actions
-                                .store(pending - 1, Ordering::Relaxed);
-                        }
-                        // Scale scroll offset proportionally so the viewport stays anchored
-                        // to the same document position when zooming.
-                        let ratio = next_zoom / self.zoom.max(0.01);
-                        let offset = self.scroll_handle.offset();
-                        self.zoom = next_zoom;
-                        self.scroll_handle
-                            .set_offset(point(offset.x * ratio, offset.y * ratio));
-                        self.last_requested_range = None;
-                        self.in_flight_pages.clear();
-                        self.tile_generation = self.tile_generation.wrapping_add(1);
                     }
                 }
-                let generation = self.tile_generation;
+
+                let decode_generation = self.decode_generation;
                 let decode_task =
                     cx.background_spawn(async move { decode_tile_to_render_image(&tile) });
                 cx.spawn_in(window, async move |this, cx| {
                     let decoded = decode_task.await;
                     let _ = this.update_in(cx, |view, window, cx| {
-                        if view.tile_generation != generation {
+                        if view.decode_generation != decode_generation {
                             return;
                         }
                         match decoded {
-                            Ok(render_image) => {
-                                if let Some(previous) = view.tiles.insert(page, render_image) {
-                                    window.drop_image(previous).log_err();
-                                }
+                            Ok((render_image, byte_size)) => {
+                                let evicted = view.tile_cache.insert(
+                                    page,
+                                    tile_dpi,
+                                    tile_epoch,
+                                    byte_size,
+                                    render_image,
+                                );
+                                Self::drop_evicted_images(evicted, window);
                                 cx.notify();
                             }
                             Err(err) => {
@@ -742,10 +1377,10 @@ impl ExtensionViewItem {
                 y_pt,
             } => {
                 let cur_x = self.scroll_handle.offset().x;
-                let target_y = self.page_y_offset(page) + y_pt * self.zoom;
+                let target_y = self.page_layout.page_y_offset(page, self.zoom) + y_pt * self.zoom;
                 self.scroll_handle
                     .set_offset(point(cur_x, px(-target_y.max(0.0))));
-                self.request_visible_tiles_and_evict(window, true, cx);
+                self.request_visible_tiles(window, true, cx);
                 cx.notify();
             }
             HostCommand::OpenLocation {
@@ -795,112 +1430,80 @@ impl ExtensionViewItem {
         }
     }
 
-    fn page_y_offset(&self, target_page: u32) -> f32 {
-        let mut y = PAGE_TOP_PADDING_PX;
-        for page in &self.pages {
-            if page.page == target_page {
-                return y;
-            }
-            y += page.height_pt * self.zoom + PAGE_GAP_PX;
-        }
-        y
-    }
-
-    fn visible_page_range(&self) -> Option<(u32, u32)> {
-        if self.pages.is_empty() {
-            return None;
-        }
-        let scroll_top = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
-        let raw_height = self.last_viewport_size.lock().1;
-        let viewport_height = if raw_height > 1.0 { raw_height } else { 800.0 };
-        let scroll_bottom = scroll_top + viewport_height;
-
-        let mut y = PAGE_TOP_PADDING_PX;
-        let mut first_visible: Option<u32> = None;
-        let mut last_visible: Option<u32> = None;
-
-        for page in &self.pages {
-            let page_height = page.height_pt * self.zoom;
-            let page_top = y;
-            let page_bottom = y + page_height;
-
-            if page_bottom >= scroll_top && page_top <= scroll_bottom {
-                first_visible.get_or_insert(page.page);
-                last_visible = Some(page.page);
-            }
-
-            y = page_bottom + PAGE_GAP_PX;
-        }
-
-        match (first_visible, last_visible) {
-            (Some(first), Some(last)) => Some((first, last)),
-            _ => {
-                let edge = if scroll_top <= PAGE_TOP_PADDING_PX {
-                    self.pages.first()?.page
-                } else {
-                    self.pages.last()?.page
-                };
-                Some((edge, edge))
-            }
-        }
-    }
-
-    fn request_visible_tiles_and_evict(
+    fn request_visible_tiles(
         &mut self,
         window: &mut Window,
         force: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some((first, last)) = self.visible_page_range() else {
+        let scroll_top = self.current_scroll_top();
+        let viewport_height = self.current_viewport_height();
+        let Some((first_idx, last_idx)) =
+            self.page_layout
+                .visible_index_range(scroll_top, viewport_height, self.zoom)
+        else {
             return;
         };
 
-        let range = (first, last);
-        if !force && self.last_requested_range == Some(range) {
+        let target_dpi = DEFAULT_DPI * self.zoom;
+        let target_dpi_key = quantize_dpi(target_dpi);
+        let current_epoch = self.document_epoch;
+        let signature = (first_idx, last_idx, target_dpi_key, current_epoch);
+        let visible_changed = self.last_visible_indices != Some((first_idx, last_idx));
+        self.last_visible_indices = Some((first_idx, last_idx));
+
+        if !force && self.last_request_signature == Some(signature) {
             return;
         }
-        self.last_requested_range = Some(range);
+        let _ = visible_changed;
 
-        let keep_start = first.saturating_sub(TILE_EVICT_MARGIN_PAGES);
-        let keep_end = last.saturating_add(TILE_EVICT_MARGIN_PAGES);
-        let evict_pages: Vec<u32> = self
-            .tiles
-            .keys()
-            .copied()
-            .filter(|&page| page < keep_start || page > keep_end)
-            .collect();
-        for page in evict_pages {
-            if let Some(image) = self.tiles.remove(&page) {
-                window.drop_image(image).log_err();
+        // During active interactive zoom, defer crisp re-rasterization until the
+        // debounce timer settles so GPU scaling stays at 60/120fps. Still request
+        // any visible page that has no fallback tile at all.
+        let zoom_in_progress = self.zoom_debounce_task.is_some();
+        let prioritized_pages =
+            self.page_layout
+                .prioritized_request_pages(first_idx, last_idx, TILE_OVERSCAN_PAGES);
+
+        let mut missing_pages = Vec::new();
+        for page in prioritized_pages {
+            if self
+                .tile_cache
+                .has_fresh_exact(page, target_dpi, current_epoch)
+            {
+                continue;
             }
-            self.in_flight_pages.remove(&page);
+            if zoom_in_progress && self.tile_cache.has_any_for_page(page) {
+                continue;
+            }
+            if self
+                .in_flight_requests
+                .get(&page)
+                .is_some_and(|&(req_dpi, req_epoch)| {
+                    req_dpi == target_dpi_key && req_epoch == current_epoch
+                })
+            {
+                continue;
+            }
+            missing_pages.push(page);
+            if missing_pages.len() >= MAX_TILES_PER_REQUEST {
+                break;
+            }
         }
 
-        let req_start = first.saturating_sub(TILE_OVERSCAN_PAGES);
-        let req_end = last.saturating_add(TILE_OVERSCAN_PAGES);
-        let mut missing_pages = Vec::new();
-        for page_dim in &self.pages {
-            let page = page_dim.page;
-            if page >= req_start
-                && page <= req_end
-                && !self.tiles.contains_key(&page)
-                && !self.in_flight_pages.contains(&page)
-            {
-                missing_pages.push(page);
-                if missing_pages.len() >= MAX_TILES_PER_REQUEST {
-                    break;
-                }
-            }
+        if !zoom_in_progress {
+            self.last_request_signature = Some(signature);
         }
 
         if !missing_pages.is_empty() {
             for &page in &missing_pages {
-                self.in_flight_pages.insert(page);
+                self.in_flight_requests
+                    .insert(page, (target_dpi_key, current_epoch));
             }
             self.send_view_event(
                 &ViewEvent::RequestTiles {
                     pages: missing_pages,
-                    dpi: DEFAULT_DPI * self.zoom,
+                    dpi: target_dpi,
                 },
                 window,
                 cx,
@@ -942,14 +1545,18 @@ impl ExtensionViewItem {
         };
 
         if let Some(id) = action_id {
-            self.send_view_event(
-                &ViewEvent::UiAction {
-                    id: id.to_string(),
-                    value: None,
-                },
-                window,
-                cx,
-            );
+            if matches!(id, "zoom_in" | "zoom_out" | "fit_width") {
+                self.handle_zoom_ui_action(id, window, cx);
+            } else {
+                self.send_view_event(
+                    &ViewEvent::UiAction {
+                        id: id.to_string(),
+                        value: None,
+                    },
+                    window,
+                    cx,
+                );
+            }
             cx.stop_propagation();
         }
     }
@@ -1001,7 +1608,7 @@ impl ExtensionViewItem {
 
 impl Render for ExtensionViewItem {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.request_visible_tiles_and_evict(window, false, cx);
+        self.request_visible_tiles(window, false, cx);
 
         let theme = cx.theme();
         let bg_color = theme.colors().editor_background;
@@ -1012,11 +1619,12 @@ impl Render for ExtensionViewItem {
         let on_action: Arc<dyn Fn(String, Option<String>, &mut Window, &mut App) + Send + Sync> =
             Arc::new(move |id, value, window, cx| {
                 let _ = view_weak.update(cx, |this, cx| {
-                    if id == "reload"
-                        && this.registered_view.sidecar_entry.is_some()
-                        && this.sidecar_client.as_ref().is_none_or(|c| c.is_closed())
-                    {
+                    if id == "reload" {
                         this.reload(window, cx);
+                        return;
+                    }
+                    if matches!(id.as_str(), "zoom_in" | "zoom_out" | "fit_width") {
+                        this.handle_zoom_ui_action(&id, window, cx);
                         return;
                     }
                     this.send_view_event(&ViewEvent::UiAction { id, value }, window, cx);
@@ -1064,7 +1672,7 @@ impl Render for ExtensionViewItem {
             .px_4()
             .w_full();
 
-        if self.pages.is_empty() {
+        if self.page_layout.is_empty() {
             pages_column = pages_column.child(
                 div()
                     .py_8()
@@ -1072,12 +1680,30 @@ impl Render for ExtensionViewItem {
                     .text_color(theme.colors().text_muted)
                     .child("Loading document…"),
             );
-        } else {
-            for page_dim in &self.pages {
+        } else if let Some(virtual_window) = self.page_layout.virtualized_window(
+            self.current_scroll_top(),
+            self.current_viewport_height(),
+            self.zoom,
+            TILE_OVERSCAN_PAGES,
+        ) {
+            if virtual_window.top_spacer_px > 0.0 {
+                pages_column = pages_column
+                    .child(div().w_full().h(px(virtual_window.top_spacer_px)).flex_shrink_0());
+            }
+
+            let target_dpi = DEFAULT_DPI * self.zoom;
+            let current_epoch = self.document_epoch;
+            let pages = self.page_layout.pages();
+
+            for page_index in virtual_window.render_start..=virtual_window.render_end {
+                let page_dim = pages[page_index];
                 let page_num = page_dim.page;
                 let width_px = px(page_dim.width_pt * self.zoom);
                 let height_px = px(page_dim.height_pt * self.zoom);
-                let tile = self.tiles.get(&page_num).cloned();
+                let tile = self
+                    .tile_cache
+                    .best_for_page(page_num, target_dpi, current_epoch)
+                    .map(|(image, _)| Arc::clone(image));
                 let highlights = self
                     .overlays
                     .get(&page_num)
@@ -1090,6 +1716,7 @@ impl Render for ExtensionViewItem {
                     .relative()
                     .w(width_px)
                     .h(height_px)
+                    .flex_shrink_0()
                     .bg(gpui::white())
                     .border_1()
                     .border_color(border_color)
@@ -1126,7 +1753,7 @@ impl Render for ExtensionViewItem {
                             .justify_center()
                             .text_xs()
                             .text_color(theme.colors().text_muted)
-                            .child(format!("Page {}", page_num + 1)),
+                            .child(format!("Page {}", page_index + 1)),
                     );
                 }
 
@@ -1145,6 +1772,15 @@ impl Render for ExtensionViewItem {
                 }
 
                 pages_column = pages_column.child(page_box);
+            }
+
+            if virtual_window.bottom_spacer_px > 0.0 {
+                pages_column = pages_column.child(
+                    div()
+                        .w_full()
+                        .h(px(virtual_window.bottom_spacer_px))
+                        .flex_shrink_0(),
+                );
             }
         }
 
@@ -1196,34 +1832,13 @@ impl Render for ExtensionViewItem {
             .track_focus(&self.focus_handle(cx))
             .key_context("ExtensionView")
             .on_action(cx.listener(|this, _: &ZoomIn, window, cx| {
-                this.send_view_event(
-                    &ViewEvent::UiAction {
-                        id: "zoom_in".to_owned(),
-                        value: None,
-                    },
-                    window,
-                    cx,
-                );
+                this.handle_zoom_ui_action("zoom_in", window, cx);
             }))
             .on_action(cx.listener(|this, _: &ZoomOut, window, cx| {
-                this.send_view_event(
-                    &ViewEvent::UiAction {
-                        id: "zoom_out".to_owned(),
-                        value: None,
-                    },
-                    window,
-                    cx,
-                );
+                this.handle_zoom_ui_action("zoom_out", window, cx);
             }))
             .on_action(cx.listener(|this, _: &FitWidth, window, cx| {
-                this.send_view_event(
-                    &ViewEvent::UiAction {
-                        id: "fit_width".to_owned(),
-                        value: None,
-                    },
-                    window,
-                    cx,
-                );
+                this.handle_zoom_ui_action("fit_width", window, cx);
             }))
             .on_action(cx.listener(|this, _: &NextPage, window, cx| {
                 this.send_view_event(
@@ -1265,7 +1880,6 @@ impl Render for ExtensionViewItem {
                     .child({
                         let viewport_size_ref = Arc::clone(&self.last_viewport_size);
                         let resize_client = self.sidecar_client.clone();
-                        let pending_zoom_for_resize = Arc::clone(&self.pending_zoom_actions);
                         let view_weak_for_resize = cx.entity().downgrade();
                         let is_pure_wasm = self.registered_view.sidecar_entry.is_none();
                         div()
@@ -1283,21 +1897,15 @@ impl Render for ExtensionViewItem {
                                             ScrollDelta::Pixels(pixels) => f32::from(pixels.y),
                                         };
                                         if delta_y > 0.0 {
-                                            this.send_view_event(
-                                                &ViewEvent::UiAction {
-                                                    id: "zoom_in".to_owned(),
-                                                    value: None,
-                                                },
+                                            this.apply_interactive_zoom(
+                                                this.zoom + ZOOM_STEP_WHEEL,
                                                 window,
                                                 cx,
                                             );
                                             cx.stop_propagation();
                                         } else if delta_y < 0.0 {
-                                            this.send_view_event(
-                                                &ViewEvent::UiAction {
-                                                    id: "zoom_out".to_owned(),
-                                                    value: None,
-                                                },
+                                            this.apply_interactive_zoom(
+                                                this.zoom - ZOOM_STEP_WHEEL,
                                                 window,
                                                 cx,
                                             );
@@ -1305,9 +1913,17 @@ impl Render for ExtensionViewItem {
                                         }
                                         return;
                                     }
-                                    this.request_visible_tiles_and_evict(window, false, cx);
+                                    let previous_visible = this.last_visible_indices;
+                                    this.request_visible_tiles(window, false, cx);
+                                    if this.last_visible_indices != previous_visible {
+                                        cx.notify();
+                                    }
                                     cx.defer_in(window, |this, window, cx| {
-                                        this.request_visible_tiles_and_evict(window, false, cx);
+                                        let before = this.last_visible_indices;
+                                        this.request_visible_tiles(window, false, cx);
+                                        if this.last_visible_indices != before {
+                                            cx.notify();
+                                        }
                                     });
                                 },
                             ))
@@ -1320,6 +1936,7 @@ impl Render for ExtensionViewItem {
                                         if (prev.0 - width_px).abs() > 2.0
                                             || (prev.1 - height_px).abs() > 2.0
                                         {
+                                            let height_changed = (prev.1 - height_px).abs() > 2.0;
                                             *prev = (width_px, height_px);
                                             let scale_factor = window.scale_factor();
                                             let resize_event = ViewEvent::Resize {
@@ -1328,9 +1945,21 @@ impl Render for ExtensionViewItem {
                                                 scale_factor,
                                             };
                                             if let Some(client) = &resize_client {
-                                                pending_zoom_for_resize
-                                                    .fetch_max(1, Ordering::Relaxed);
                                                 let _ = client.send_view_event(&resize_event);
+                                                if height_changed {
+                                                    let view_weak = view_weak_for_resize.clone();
+                                                    window.defer(cx, move |window, cx| {
+                                                        let _ = view_weak.update(cx, |this, cx| {
+                                                            let before = this.last_visible_indices;
+                                                            this.request_visible_tiles(
+                                                                window, false, cx,
+                                                            );
+                                                            if this.last_visible_indices != before {
+                                                                cx.notify();
+                                                            }
+                                                        });
+                                                    });
+                                                }
                                             } else if is_pure_wasm {
                                                 let view_weak = view_weak_for_resize.clone();
                                                 window.defer(cx, move |window, cx| {
@@ -1340,6 +1969,15 @@ impl Render for ExtensionViewItem {
                                                             window,
                                                             cx,
                                                         );
+                                                        if height_changed {
+                                                            let before = this.last_visible_indices;
+                                                            this.request_visible_tiles(
+                                                                window, false, cx,
+                                                            );
+                                                            if this.last_visible_indices != before {
+                                                                cx.notify();
+                                                            }
+                                                        }
                                                     });
                                                 });
                                             }
@@ -1482,8 +2120,14 @@ fn validate_tile_dimensions(width: u32, height: u32) -> Result<usize> {
     Ok(byte_len)
 }
 
-/// Decodes a [`TilePayload`] into a GPUI [`RenderImage`].
-pub(crate) fn decode_tile_to_render_image(tile: &TilePayload) -> Result<Arc<RenderImage>> {
+pub(crate) fn swizzle_rgba_to_bgra_in_place(bytes: &mut [u8]) {
+    for pixel in bytes.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+}
+
+/// Decodes a [`TilePayload`] into a GPUI [`RenderImage`] and its RGBA/BGRA byte size.
+pub(crate) fn decode_tile_to_render_image(tile: &TilePayload) -> Result<(Arc<RenderImage>, usize)> {
     let mut rgba = match tile {
         TilePayload::SharedMemory {
             path,
@@ -1538,14 +2182,14 @@ pub(crate) fn decode_tile_to_render_image(tile: &TilePayload) -> Result<Arc<Rend
         }
     };
 
+    let byte_size = rgba.as_raw().len();
     // GPUI uploads RenderImage frames as BGRA8 textures.
-    for pixel in rgba.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
+    swizzle_rgba_to_bgra_in_place(rgba.as_mut());
 
-    Ok(Arc::new(RenderImage::new(smallvec![image::Frame::new(
-        rgba
-    )])))
+    Ok((
+        Arc::new(RenderImage::new(smallvec![image::Frame::new(rgba)])),
+        byte_size,
+    ))
 }
 
 /// Opens a file in `workspace` and jumps to `(line, column)` (1-based).
@@ -1731,5 +2375,176 @@ fn uri_to_path(uri: &str) -> Option<PathBuf> {
         Some(PathBuf::from(rest))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_pages(count: u32, width_pt: f32, height_pt: f32) -> Vec<PageDimensions> {
+        (1..=count)
+            .map(|page| PageDimensions {
+                page,
+                width_pt,
+                height_pt,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn page_layout_index_virtualized_spacers_match_non_virtualized_positions() {
+        let mut pages = Vec::new();
+        for page in 1..=200 {
+            let (width_pt, height_pt) = if page % 5 == 0 {
+                (841.89, 595.28)
+            } else {
+                (612.0, 792.0)
+            };
+            pages.push(PageDimensions {
+                page,
+                width_pt,
+                height_pt,
+            });
+        }
+
+        let mut layout = PageLayoutIndex::default();
+        layout.set_pages(pages.clone());
+
+        for &zoom in &[0.5_f32, 1.0, 1.5, 2.25] {
+            let full_content_height: f64 = pages
+                .iter()
+                .map(|p| (p.height_pt as f64) * (zoom as f64))
+                .sum::<f64>()
+                + ((pages.len() - 1) as f64) * (PAGE_GAP_PX as f64);
+
+            for &scroll_top in &[0.0_f32, 500.0, 12_345.0, 80_000.0, full_content_height as f32] {
+                let win = layout
+                    .virtualized_window(scroll_top, 900.0, zoom, TILE_OVERSCAN_PAGES)
+                    .expect("non-empty document should produce a virtualized window");
+
+                // Only visible ± overscan pages are materialized (constant bounded count).
+                let rendered_count = win.render_end - win.render_start + 1;
+                assert!(
+                    rendered_count <= 12,
+                    "expected small virtualized slice for 200-page PDF, got {rendered_count}"
+                );
+
+                // Reconstruct total column height with top/bottom spacers and verify subpixel equivalence.
+                let mut reconstructed_height = 0.0_f64;
+                let mut child_count = 0usize;
+                if win.top_spacer_px > 0.0 {
+                    reconstructed_height += win.top_spacer_px as f64;
+                    child_count += 1;
+                }
+                let first_rendered_top_inside_column = if child_count > 0 {
+                    reconstructed_height + PAGE_GAP_PX as f64
+                } else {
+                    0.0
+                };
+                for idx in win.render_start..=win.render_end {
+                    if child_count > 0 {
+                        reconstructed_height += PAGE_GAP_PX as f64;
+                    }
+                    reconstructed_height += (pages[idx].height_pt as f64) * (zoom as f64);
+                    child_count += 1;
+                }
+                if win.bottom_spacer_px > 0.0 {
+                    reconstructed_height += PAGE_GAP_PX as f64 + win.bottom_spacer_px as f64;
+                }
+
+                assert!(
+                    (reconstructed_height - full_content_height).abs() < 0.1,
+                    "total virtualized height mismatch at zoom={zoom} scroll={scroll_top}: {reconstructed_height} vs {full_content_height}"
+                );
+
+                let expected_first_top =
+                    (layout.top_px_for_index(win.render_start, zoom) - PAGE_TOP_PADDING_PX) as f64;
+                assert!(
+                    (first_rendered_top_inside_column - expected_first_top).abs() < 0.1,
+                    "first rendered page Y offset mismatch at zoom={zoom} scroll={scroll_top}: {first_rendered_top_inside_column} vs {expected_first_top}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn page_layout_index_visible_range_and_prioritized_prefetch_order() {
+        let mut layout = PageLayoutIndex::default();
+        layout.set_pages(make_pages(20, 612.0, 792.0));
+
+        // Scroll directly to page 10 (index 9).
+        let page10_top = layout.page_y_offset(10, 1.0);
+        let (first, last) = layout
+            .visible_index_range(page10_top + 10.0, 900.0, 1.0)
+            .unwrap();
+        assert_eq!((first, last), (9, 10));
+
+        // Visible pages [10, 11] must precede prefetch pages [12, 9, 13, 8].
+        let prioritized = layout.prioritized_request_pages(first, last, 2);
+        assert_eq!(prioritized, vec![10, 11, 12, 9, 13, 8]);
+    }
+
+    #[test]
+    fn host_tile_cache_lru_eviction_by_count_and_byte_budget() {
+        // Max 4 entries, max 250 bytes -> inserting 3 x 100-byte tiles must evict LRU.
+        let mut cache: HostTileCache<&'static str> = HostTileCache::new(4, 250);
+        assert!(cache.insert(1, 144.0, 1, 100, "p1").is_empty());
+        assert!(cache.insert(2, 144.0, 1, 100, "p2").is_empty());
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 200);
+
+        // Touch page 1 so page 2 becomes LRU.
+        let (val, exact) = cache.best_for_page(1, 144.0, 1).unwrap();
+        assert_eq!(*val, "p1");
+        assert!(exact);
+
+        // Inserting page 3 (100 bytes) exceeds 250-byte budget and evicts page 2.
+        let evicted = cache.insert(3, 144.0, 1, 100, "p3");
+        assert_eq!(evicted, vec!["p2"]);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 200);
+        assert!(!cache.has_any_for_page(2));
+        assert!(cache.has_fresh_exact(1, 144.0, 1));
+        assert!(cache.has_fresh_exact(3, 144.0, 1));
+    }
+
+    #[test]
+    fn host_tile_cache_fallback_prefers_current_epoch_and_closest_dpi() {
+        let mut cache: HostTileCache<&'static str> = HostTileCache::new(8, 10_000);
+        cache.insert(1, 144.0, 1, 100, "epoch1_144");
+        cache.insert(1, 216.0, 1, 100, "epoch1_216");
+
+        // During interactive zoom to 180 DPI (equidistant from 144 and 216), prefer higher DPI (216) for sharper downscale.
+        let (val, exact) = cache.best_for_page(1, 180.0, 1).unwrap();
+        assert_eq!(*val, "epoch1_216");
+        assert!(!exact);
+
+        // After live reload (epoch 2), old epoch tile stays visible as non-exact fallback (zero flash).
+        assert!(!cache.has_fresh_exact(1, 144.0, 2));
+        let (fallback, exact_after_reload) = cache.best_for_page(1, 144.0, 2).unwrap();
+        assert_eq!(*fallback, "epoch1_144");
+        assert!(!exact_after_reload);
+
+        // Once fresh epoch-2 tile arrives at 288 DPI, fallback prefers epoch-2 over stale epoch-1.
+        cache.insert(1, 288.0, 2, 100, "epoch2_288");
+        let (fresh_fallback, _) = cache.best_for_page(1, 144.0, 2).unwrap();
+        assert_eq!(*fresh_fallback, "epoch2_288");
+    }
+
+    #[test]
+    fn compute_anchored_zoom_scroll_preserves_viewport_center() {
+        // Viewport height 800, scrolled down 1000 px -> center is at 1400 px.
+        // Doubling zoom from 1.0 -> 2.0 should move center to 2800 px -> scroll_top = 2400 px (offset_y = -2400).
+        let (new_x, new_y) = compute_anchored_zoom_scroll(-20.0, -1000.0, 800.0, 1.0, 2.0);
+        assert!((new_x - (-40.0)).abs() < 0.01);
+        assert!((new_y - (-2400.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn swizzle_rgba_to_bgra_in_place_swaps_red_and_blue() {
+        let mut pixels = vec![10, 20, 30, 255, 200, 100, 50, 128];
+        swizzle_rgba_to_bgra_in_place(&mut pixels);
+        assert_eq!(pixels, vec![30, 20, 10, 255, 50, 100, 200, 128]);
     }
 }

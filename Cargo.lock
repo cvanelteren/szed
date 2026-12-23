@@ -6186,6 +6186,7 @@ dependencies = [
  "image",
  "language",
  "log",
+ "lru 0.16.4",
  "lsp",
  "menu",
  "parking_lot",
@@ -23684,7 +23685,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "extension_sidecar",
+ "libc",
  "log",
+ "lru 0.16.4",
+ "parking_lot",
  "serde",
  "serde_json",
  "smol",

@@ -2,14 +2,19 @@
 
 use anyhow::Result;
 use std::io;
-use zed_pdf_sidecar::backend::PopplerBackend;
-use zed_pdf_sidecar::{PdfSidecarSession, run_stdio_loop};
+use std::sync::Arc;
+use zed_pdf_sidecar::backend::{AutoPdfBackend, PdfBackend as _};
+use zed_pdf_sidecar::{PdfSidecarSession, run_stdio_loop_async};
 
 fn main() -> Result<()> {
-    let backend = PopplerBackend::new();
-    let mut session = PdfSidecarSession::new(backend)?;
+    let backend = Arc::new(AutoPdfBackend::detect());
+    log::info!(
+        "zed-pdf-sidecar initialized with `{}` backend",
+        backend.backend_name()
+    );
+    let session = PdfSidecarSession::new(backend)?;
 
     let stdin = io::stdin();
     let stdout = io::stdout();
-    run_stdio_loop(&mut session, stdin.lock(), stdout.lock())
+    run_stdio_loop_async(session, stdin.lock(), stdout)
 }
