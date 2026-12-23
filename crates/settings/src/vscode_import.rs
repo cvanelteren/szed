@@ -213,6 +213,7 @@ impl VsCodeSettings {
             hide_mouse: None,
             image_viewer: None,
             markdown_preview: None,
+            svg_preview: None,
             journal: None,
             language_models: None,
             line_indicator_format: None,

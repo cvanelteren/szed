@@ -140,6 +140,13 @@
     // limit_content_width is enabled.
     "max_width": 800,
   },
+  // SVG preview settings
+  "svg_preview": {
+    // Whether to automatically open SVG files in the native SVG preview.
+    "open_svg_files_in_preview": true,
+    // Default background behind SVG graphics: "checkerboard", "light", or "dark"
+    "default_background": "checkerboard",
+  },
   // Determines the modifier to be used to add multiple cursors with the mouse. The open hover link mouse gestures will adapt such that it do not conflict with the multicursor modifier.
   //
   // 1. Maps to `Alt` on Linux and Windows and to `Option` on MacOS:
