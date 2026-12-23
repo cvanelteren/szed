@@ -1,8 +1,4 @@
-> [!IMPORTANT]
-> Remove this line to confirm you've reviewed this PR before submitting.
-<p align="center">
-  <img src="./assets/images/szed_logo.svg" alt="szed (Scientific Zed) logo" width="104" height="104" />
-</p>
+
 
 <h1 align="center">szed (Scientific Zed)</h1>
 
