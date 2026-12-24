@@ -13077,6 +13077,63 @@ dependencies = [
 ]
 
 [[package]]
+name = "org_core"
+version = "0.1.0"
+dependencies = [
+ "aho-corasick",
+ "anyhow",
+ "chrono",
+ "ignore",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
+name = "org_lsp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "lsp-types",
+ "org_core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "url",
+]
+
+[[package]]
+name = "org_mode"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "collections",
+ "editor",
+ "extension_views",
+ "futures 0.3.34",
+ "gpui",
+ "language",
+ "log",
+ "multi_buffer",
+ "org_core",
+ "project",
+ "repl",
+ "serde",
+ "serde_json",
+ "smol",
+ "tempfile",
+ "text",
+ "theme",
+ "ui",
+ "util",
+ "uuid",
+ "workspace",
+]
+
+[[package]]
 name = "ouroboros"
 version = "0.18.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -23412,6 +23469,7 @@ dependencies = [
  "notifications",
  "onboarding",
  "orca_panel",
+ "org_mode",
  "outline",
  "outline_panel",
  "parking_lot",

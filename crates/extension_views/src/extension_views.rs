@@ -15,7 +15,9 @@ pub use crate::registry::{
     BusMessage, ExtensionMessageBus, ExtensionViewRegistry, RegisteredCustomView,
     RegisteredExtensionCommand,
 };
-pub use crate::view_item::{ExtensionViewEvent, ExtensionViewItem};
+pub use crate::view_item::{
+    ExtensionViewEvent, ExtensionViewItem, open_custom_view_in_workspace,
+};
 
 /// Registers [`ExtensionViewRegistry`] as a GPUI global and hooks it into [`ExtensionHostProxy`].
 ///

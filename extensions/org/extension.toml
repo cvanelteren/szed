@@ -1,0 +1,15 @@
+id = "org"
+name = "Org"
+description = "Org-mode syntax, outline, code-block injections, and Org/Obsidian vault LSP for szed."
+version = "0.1.0"
+schema_version = 1
+authors = ["Casper van Elteren <casper@szed.dev>"]
+repository = "https://github.com/cvanelteren/zed"
+
+[language_servers.org-lsp]
+name = "Org Vault LSP"
+languages = ["Org", "Markdown"]
+
+[grammars.org]
+repository = "https://github.com/milisims/tree-sitter-org"
+commit = "64cfbc213f5a83da17632c95382a5a0a2f3357c1"

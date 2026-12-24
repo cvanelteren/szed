@@ -2246,7 +2246,7 @@ pub(crate) fn open_location_in_workspace(
 }
 
 /// Opens an [`ExtensionViewItem`] for `(view_id, uri)` in `workspace`, optionally split to the side.
-pub(crate) fn open_custom_view_in_workspace(
+pub fn open_custom_view_in_workspace(
     workspace: WeakEntity<Workspace>,
     view_id: String,
     uri: String,

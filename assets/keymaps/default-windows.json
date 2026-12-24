@@ -1763,4 +1763,30 @@
       "ctrl-enter": "orca_panel::SendMessageNow",
     },
   },
+  {
+    "context": "Workspace",
+    "bindings": {
+      "ctrl-alt-v": "org_mode::ToggleVaultPanel",
+      "ctrl-alt-g": "org_mode::OpenKnowledgeGraph",
+      "ctrl-alt-d": "org_mode::OpenDailyNote",
+      "ctrl-alt-c": "org_mode::QuickCapture",
+    },
+  },
+  {
+    "context": "Editor && mode == full && extension == org",
+    "bindings": {
+      "tab": "org_mode::CycleFold",
+      "shift-tab": "org_mode::CycleGlobalFold",
+      "ctrl-c ctrl-t": "org_mode::CycleTodo",
+      "ctrl-c ctrl-c": "org_mode::ToggleCheckbox",
+      "ctrl-c ctrl-q": "org_mode::EditTags",
+      "ctrl-c ctrl-s": "org_mode::ScheduleHeading",
+      "ctrl-c ctrl-d": "org_mode::SetDeadline",
+      "ctrl-c .": "org_mode::InsertActiveTimestamp",
+      "ctrl-c !": "org_mode::InsertInactiveTimestamp",
+      "alt-enter": "org_mode::FollowLink",
+      "ctrl-alt-enter": "org_mode::RunBabelBlock",
+      "ctrl-shift-v": "org_mode::OpenPreviewToTheSide",
+    },
+  },
 ]

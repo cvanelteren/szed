@@ -1,0 +1,14 @@
+name = "Org"
+grammar = "org"
+path_suffixes = ["org", "org_archive"]
+line_comments = ["# "]
+tab_size = 2
+hard_tabs = false
+word_characters = ["-", "_"]
+brackets = [
+    { start = "[", end = "]", close = true, newline = false },
+    { start = "(", end = ")", close = true, newline = false },
+    { start = "{", end = "}", close = true, newline = false },
+    { start = "<", end = ">", close = false, newline = false },
+    { start = "\"", end = "\"", close = true, newline = false },
+]

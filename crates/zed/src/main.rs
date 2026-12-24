@@ -721,6 +721,7 @@ fn main() {
         image_viewer::init(cx);
         extension_views::init_workspace(cx);
         orca_panel::init(cx);
+        org_mode::init(cx);
         repl::notebook::init(cx);
         diagnostics::init(cx);
 

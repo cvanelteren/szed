@@ -584,7 +584,7 @@ fn runnable_ranges(
     cx: &mut App,
 ) -> (Vec<Range<Point>>, Option<Point>) {
     if let Some(language) = buffer.language()
-        && language.name() == "Markdown"
+        && matches!(language.name().as_ref(), "Markdown" | "Org")
     {
         return (markdown_code_blocks(buffer, range, cx), None);
     }
