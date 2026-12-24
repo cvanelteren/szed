@@ -1,0 +1,28 @@
+[package]
+name = "org_lsp"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/org_lsp.rs"
+doctest = false
+
+[[bin]]
+name = "org-lsp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+lsp-types.workspace = true
+org_core.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

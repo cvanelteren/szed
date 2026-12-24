@@ -1,0 +1,17 @@
+[package]
+name = "zed_org"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/org.rs"
+crate-type = ["cdylib"]
+test = false
+
+[dependencies]
+zed_extension_api = "0.1.0"
