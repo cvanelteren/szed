@@ -134,36 +134,21 @@ fn register_workspace_actions(workspace: &mut Workspace, ws: WeakEntity<Workspac
     workspace.register_action(|workspace, _: &ToggleVaultPanel, window, cx| {
         workspace.toggle_panel_focus::<OrgVaultPanel>(window, cx);
     });
-    {
-        let ws = ws.clone();
-        workspace.register_action(move |_, _: &OpenKnowledgeGraph, window, cx| {
-            OrgGraphView::open(ws.clone(), GraphMode::Global, window, cx);
-        });
-    }
-    {
-        let ws = ws.clone();
-        workspace.register_action(move |_, _: &OpenLocalGraph, window, cx| {
-            OrgGraphView::open(ws.clone(), GraphMode::Local, window, cx);
-        });
-    }
-    {
-        let ws = ws.clone();
-        workspace.register_action(move |_, _: &OpenPreview, window, cx| {
-            OrgPreviewView::open(ws.clone(), OrgPreviewMode::Pinned, false, window, cx);
-        });
-    }
-    {
-        let ws = ws.clone();
-        workspace.register_action(move |_, _: &OpenPreviewToTheSide, window, cx| {
-            OrgPreviewView::open(ws.clone(), OrgPreviewMode::Pinned, true, window, cx);
-        });
-    }
-    {
-        let ws = ws.clone();
-        workspace.register_action(move |_, _: &OpenFollowingPreview, window, cx| {
-            OrgPreviewView::open(ws.clone(), OrgPreviewMode::Follow, true, window, cx);
-        });
-    }
+    workspace.register_action(|workspace, _: &OpenKnowledgeGraph, window, cx| {
+        OrgGraphView::open(workspace, GraphMode::Global, window, cx);
+    });
+    workspace.register_action(|workspace, _: &OpenLocalGraph, window, cx| {
+        OrgGraphView::open(workspace, GraphMode::Local, window, cx);
+    });
+    workspace.register_action(|workspace, _: &OpenPreview, window, cx| {
+        OrgPreviewView::open(workspace, OrgPreviewMode::Pinned, false, window, cx);
+    });
+    workspace.register_action(|workspace, _: &OpenPreviewToTheSide, window, cx| {
+        OrgPreviewView::open(workspace, OrgPreviewMode::Pinned, true, window, cx);
+    });
+    workspace.register_action(|workspace, _: &OpenFollowingPreview, window, cx| {
+        OrgPreviewView::open(workspace, OrgPreviewMode::Follow, true, window, cx);
+    });
     {
         let ws = ws.clone();
         workspace.register_action(move |_, _: &CycleFold, window, cx| {
@@ -589,6 +574,58 @@ pub(crate) fn show_status_toast(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    async fn dispatch_graph_and_preview_actions_in_workspace(cx: &mut gpui::TestAppContext) {
+        use workspace::{AppState, MultiWorkspace};
+
+        let _state = cx.update(|cx| {
+            cx.set_global(db::AppDatabase::test_new());
+            let state = AppState::test(cx);
+            editor::init(cx);
+            init(cx);
+            state
+        });
+        let project = project::Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
+        let (root, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = root.read_with(cx, |root, _| root.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            window.focus(&workspace.focus_handle(cx), cx);
+        });
+        cx.run_until_parked();
+
+        cx.dispatch_action(OpenKnowledgeGraph);
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.active_item_as::<OrgGraphView>(cx).is_some());
+        });
+        workspace.update(cx, |_, cx| {
+            let store = OrgVaultStore::for_workspace(cx.entity_id(), cx).expect("registered vault");
+            store.update(cx, |store, cx| {
+                store.upsert_immediate("a.org".into(), "#+TITLE: A\n[[B]]", cx);
+                store.upsert_immediate("b.org".into(), "#+TITLE: B", cx);
+                store.set_active_editor_context(Some("a.org".into()), 0, None, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(OpenLocalGraph);
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.items_of_type::<OrgGraphView>(cx).count(), 2);
+        });
+        cx.dispatch_action(ToggleVaultPanel);
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            let panel = workspace.panel::<OrgVaultPanel>(cx).expect("registered panel");
+            assert!(panel.focus_handle(cx).contains_focused(window, cx));
+        });
+        cx.dispatch_action(OpenPreviewToTheSide);
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.item_of_type::<OrgPreviewView>(cx).is_some());
+        });
+    }
 
     #[test]
     fn daily_note_template_carries_over_open_todos() {

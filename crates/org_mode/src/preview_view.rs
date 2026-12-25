@@ -59,16 +59,13 @@ impl Focusable for OrgPreviewView {
 
 impl OrgPreviewView {
     pub fn open(
-        workspace: WeakEntity<Workspace>,
+        workspace: &mut Workspace,
         mode: OrgPreviewMode,
         split_to_side: bool,
         window: &mut Window,
-        cx: &mut App,
+        cx: &mut Context<Workspace>,
     ) {
-        let Some(ws) = workspace.upgrade() else {
-            return;
-        };
-        let Some(store) = OrgVaultStore::for_workspace(ws.entity_id(), cx) else {
+        let Some(store) = OrgVaultStore::for_workspace(cx.entity_id(), cx) else {
             return;
         };
         let pinned_path = if mode == OrgPreviewMode::Pinned {
@@ -76,18 +73,17 @@ impl OrgPreviewView {
         } else {
             None
         };
-        let view = cx.new(|cx| Self::new(workspace.clone(), store, mode, pinned_path, window, cx));
-        ws.update(cx, |workspace, cx| {
-            if split_to_side {
-                let active_pane = workspace.active_pane().clone();
-                let adjacent = workspace.adjacent_pane_of(&active_pane, window, cx);
-                adjacent.update(cx, |pane, cx| {
-                    pane.add_item(Box::new(view), true, false, None, window, cx);
-                });
-            } else {
-                workspace.add_item_to_center(Box::new(view), window, cx);
-            }
-        });
+        let weak_workspace = cx.weak_entity();
+        let view = cx.new(|cx| Self::new(weak_workspace, store, mode, pinned_path, window, cx));
+        if split_to_side {
+            let active_pane = workspace.active_pane().clone();
+            let adjacent = workspace.adjacent_pane_of(&active_pane, window, cx);
+            adjacent.update(cx, |pane, cx| {
+                pane.add_item(Box::new(view), true, false, None, window, cx);
+            });
+        } else {
+            workspace.add_item_to_center(Box::new(view), window, cx);
+        }
     }
 
     pub fn new(
