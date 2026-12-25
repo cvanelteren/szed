@@ -322,9 +322,13 @@ impl ForceLayout {
     }
 
     pub fn pin_node(&mut self, index: usize, x: f32, y: f32) {
-        if let Some(pos) = self.positions.get_mut(index) {
-            *pos = (x, y);
+        if !x.is_finite() || !y.is_finite() {
+            return;
         }
+        let Some(position) = self.positions.get_mut(index) else {
+            return;
+        };
+        *position = (x, y);
         if let Some(vel) = self.velocities.get_mut(index) {
             *vel = (0.0, 0.0);
         }
@@ -344,6 +348,12 @@ impl ForceLayout {
     /// Advances the Fruchterman-Reingold force simulation by one step.
     /// Returns the total kinetic energy (mean displacement) for settle detection.
     pub fn step(&mut self, edges: &[GraphEdge]) -> f32 {
+        for (position, velocity) in self.positions.iter_mut().zip(&mut self.velocities) {
+            if !position.0.is_finite() || !position.1.is_finite() {
+                *position = (0.0, 0.0);
+                *velocity = (0.0, 0.0);
+            }
+        }
         let count = self.positions.len();
         if count <= 1 {
             self.settled = true;
@@ -423,6 +433,49 @@ impl ForceLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_and_coincident_nodes_keep_finite_positions() {
+        let mut layout = ForceLayout::initialize(0, LayoutConfig::default());
+        assert_eq!(layout.step(&[]), 0.0);
+        assert!(layout.settled);
+
+        let mut layout = ForceLayout::initialize(3, LayoutConfig::default());
+        layout.positions.fill((0.0, 0.0));
+        layout.pin_node(0, f32::NAN, f32::INFINITY);
+        assert!(!layout.pinned.contains(&0));
+        layout.positions[2].0 = f32::NAN;
+        let edge = GraphEdge {
+            source: 0,
+            target: 1,
+            kind: LinkKind::Wiki,
+        };
+        assert!(layout.step(&[edge]).is_finite());
+        assert!(layout.positions.iter().all(|(x, y)| x.is_finite() && y.is_finite()));
+    }
+
+    #[test]
+    fn scans_deep_vault_and_traverses_large_local_graph() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut directory = root.path().to_path_buf();
+        for _ in 0..64 {
+            directory.push("d");
+            std::fs::create_dir(&directory)?;
+        }
+        for index in 0..1100 {
+            std::fs::write(
+                directory.join(format!("note{index}.org")),
+                format!("#+TITLE: note{index}\n[[note{}]]\n", index + 1),
+            )?;
+        }
+        let vault = VaultIndex::scan_directory(root.path());
+        let graph = build_graph(&vault, &GraphFilter::all());
+        assert_eq!(graph.nodes.len(), 1100);
+        assert_eq!(graph.edges.len(), 1099);
+        let local = local_subgraph(&graph, &directory.join("note0.org"), 1100);
+        assert_eq!(local.nodes.len(), graph.nodes.len());
+        Ok(())
+    }
 
     #[test]
     fn builds_global_and_local_graphs_and_settles_layout() {

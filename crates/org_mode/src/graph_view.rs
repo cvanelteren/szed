@@ -21,6 +21,7 @@ use ui::{
     Button, ButtonSize, ButtonStyle, Color, Icon, IconName, Label, LabelSize, TintColor,
     prelude::*,
 };
+use util::ResultExt as _;
 use workspace::{
     Workspace,
     item::{Item, TabContentParams},
@@ -28,6 +29,9 @@ use workspace::{
 
 use crate::open_note_location;
 use crate::vault_store::{OrgVaultEvent, OrgVaultStore};
+
+// Repulsion compares every pair on the UI thread. Keep the initial spiral for larger graphs.
+const MAX_SIMULATED_NODES: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphMode {
@@ -81,21 +85,17 @@ impl Focusable for OrgGraphView {
 
 impl OrgGraphView {
     pub fn open(
-        workspace: WeakEntity<Workspace>,
+        workspace: &mut Workspace,
         mode: GraphMode,
         window: &mut Window,
-        cx: &mut App,
+        cx: &mut Context<Workspace>,
     ) {
-        let Some(ws) = workspace.upgrade() else {
+        let Some(store) = OrgVaultStore::for_workspace(cx.entity_id(), cx) else {
             return;
         };
-        let Some(store) = OrgVaultStore::for_workspace(ws.entity_id(), cx) else {
-            return;
-        };
-        let view = cx.new(|cx| Self::new(workspace.clone(), store, mode, window, cx));
-        ws.update(cx, |workspace, cx| {
-            workspace.add_item_to_center(Box::new(view), window, cx);
-        });
+        let weak_workspace = cx.weak_entity();
+        let view = cx.new(|cx| Self::new(weak_workspace, store, mode, window, cx));
+        workspace.add_item_to_center(Box::new(view), window, cx);
     }
 
     pub fn new(
@@ -169,21 +169,15 @@ impl OrgGraphView {
 
         let node_count = graph.nodes.len();
         self.layout = ForceLayout::initialize(node_count, LayoutConfig::default());
-        // Warm-start a few steps immediately so initial render is well spread out.
-        for _ in 0..24 {
-            self.layout.step(&graph.edges);
-            if self.layout.settled {
-                break;
-            }
-        }
         self.graph = Arc::new(graph);
         self.hovered_node = None;
+        self.drag_state = None;
         self.start_simulation_loop(cx);
         cx.notify();
     }
 
     fn start_simulation_loop(&mut self, cx: &mut Context<Self>) {
-        if self.layout.settled || self.graph.nodes.len() <= 1 {
+        if self.layout.settled || !(2..=MAX_SIMULATED_NODES).contains(&self.graph.nodes.len()) {
             self.sim_task = None;
             return;
         }
@@ -226,10 +220,8 @@ impl OrgGraphView {
             let dx = wx - nx;
             let dy = wy - ny;
             let dist_sq = dx * dx + dy * dy;
-            if dist_sq <= radius * radius {
-                if best.is_none_or(|(_, best_sq)| dist_sq < best_sq) {
-                    best = Some((idx, dist_sq));
-                }
+            if dist_sq <= radius * radius && best.is_none_or(|(_, best_sq)| dist_sq < best_sq) {
+                best = Some((idx, dist_sq));
             }
         }
         best.map(|(idx, _)| idx)
@@ -503,6 +495,9 @@ impl Render for OrgGraphView {
                                     ) else {
                                         continue;
                                     };
+                                    if (x1, y1) == (x2, y2) {
+                                        continue;
+                                    }
                                     let is_highlighted = hovered.is_some_and(|h| {
                                         edge.source == h || edge.target == h
                                     });
@@ -563,8 +558,9 @@ impl Render for OrgGraphView {
                                             .border_color(text_color),
                                     );
 
-                                    if show_labels || is_hovered || is_active {
-                                        let label_str: SharedString = node.title.clone().into();
+                                    if (show_labels && bounds.contains(&pos)) || is_hovered || is_active {
+                                        let label_str: SharedString =
+                                            node.title.replace(['\r', '\n'], " ").into();
                                         let label_color = if dimmed {
                                             muted_text_color.opacity(0.25)
                                         } else if is_hovered || is_active {
@@ -591,14 +587,16 @@ impl Render for OrgGraphView {
                                             pos.x - shaped.width * 0.5,
                                             pos.y + px(radius + 3.0),
                                         );
-                                        let _ = shaped.paint(
-                                            label_origin,
-                                            px(14.0),
-                                            gpui::TextAlign::Left,
-                                            None,
-                                            window,
-                                            cx,
-                                        );
+                                        shaped
+                                            .paint(
+                                                label_origin,
+                                                px(14.0),
+                                                gpui::TextAlign::Left,
+                                                None,
+                                                window,
+                                                cx,
+                                            )
+                                            .log_err();
                                     }
                                 }
                             },
