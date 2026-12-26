@@ -1,7 +1,3 @@
-> [!IMPORTANT]
-> Remove this line to confirm you've reviewed this PR before submitting.
-
-
 <h1 align="center">szed (Scientific Zed)</h1>
 
 <p align="center">
