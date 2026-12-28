@@ -3,8 +3,8 @@ name = "Org"
 description = "Org-mode syntax, outline, code-block injections, and Org/Obsidian vault LSP for szed."
 version = "0.1.0"
 schema_version = 1
-authors = ["Casper van Elteren <casper@szed.dev>"]
-repository = "https://github.com/cvanelteren/zed"
+authors = ["cvanelteren"]
+repository = "https://github.com/cvanelteren/szed"
 
 [language_servers.org-lsp]
 name = "Org Vault LSP"

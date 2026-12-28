@@ -321,7 +321,7 @@ impl OrgGraphView {
             )
             .child(div().flex_1())
             .child(
-                Label::new(format!("{node_count} nodes · {edge_count} edges"))
+                Label::new(format!("{node_count} nodes, {edge_count} edges"))
                     .size(LabelSize::XSmall)
                     .color(Color::Muted),
             )

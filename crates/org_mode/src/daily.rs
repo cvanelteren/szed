@@ -59,7 +59,7 @@ pub fn build_daily_note_template(vault_root: &Path, date: NaiveDate) -> String {
     };
 
     format!(
-        ":PROPERTIES:\n:ID: {id}\n:END:\n#+TITLE: {title}\n#+FILETAGS: :daily:\n#+DATE: <{}>\n\n[[{}][← Previous]] · [[{}][Next →]]\n\n* Focus & Tasks\n{carried_section}\n\n* Notes\n\n* Log\n",
+        ":PROPERTIES:\n:ID: {id}\n:END:\n#+TITLE: {title}\n#+FILETAGS: :daily:\n#+DATE: <{}>\n\n[[{}][← Previous]] | [[{}][Next →]]\n\n* Focus & Tasks\n{carried_section}\n\n* Notes\n\n* Log\n",
         date.format("%Y-%m-%d %a"),
         prev_date.format("%Y-%m-%d"),
         next_date.format("%Y-%m-%d"),

@@ -408,7 +408,7 @@ impl OrgLspServer {
         };
 
         let markdown = format!(
-            "### {}\n*{}* · {} backlinks{}\n\n{}",
+            "### {}\n*{}* | {} backlinks{}\n\n{}",
             target_doc.title,
             resolved
                 .path

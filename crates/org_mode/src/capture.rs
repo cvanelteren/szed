@@ -214,7 +214,7 @@ impl Render for QuickCaptureModal {
                     .justify_between()
                     .child(Label::new("Org Quick Capture").size(LabelSize::Default))
                     .child(
-                        Label::new("Enter to save · Esc to cancel")
+                        Label::new("Enter to save | Esc to cancel")
                             .size(LabelSize::XSmall)
                             .color(Color::Muted),
                     ),

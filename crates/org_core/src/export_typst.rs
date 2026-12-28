@@ -648,7 +648,7 @@ mod tests {
     #[test]
     fn exports_org_document_to_typst() {
         let org = r#"#+TITLE: Complex Systems
-#+AUTHOR: Casper
+#+AUTHOR: Ada Lovelace
 * Introduction
 Energy is $E = \frac{1}{2} m v^2$.
 

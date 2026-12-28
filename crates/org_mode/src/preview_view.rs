@@ -570,7 +570,7 @@ impl Render for OrgPreviewView {
                                         .header_args
                                         .session
                                         .as_ref()
-                                        .map(|s| format!(" · :session {s}"))
+                                        .map(|s| format!(" | :session {s}"))
                                         .unwrap_or_default()
                                 ))
                                 .size(LabelSize::XSmall)
