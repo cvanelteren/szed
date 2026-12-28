@@ -74,10 +74,12 @@ jobs:
         run: |
           cargo build --release --locked \
             -p zed \
+            -p org_lsp \
             -p zed_pdf_sidecar \
             -p zed_latex_sync_sidecar \
             -p zed_typst_sync_sidecar \
             --bin zed \
+            --bin org-lsp \
             --bin zed-pdf-sidecar \
             --bin zed-latex-sync-sidecar \
             --bin zed-typst-sync-sidecar
@@ -94,10 +96,11 @@ jobs:
           mkdir -p "${STAGE}/bin" "${STAGE}/extensions"
 
           cp target/release/zed "${STAGE}/bin/szed"
+          cp target/release/org-lsp "${STAGE}/bin/"
           cp target/release/zed-pdf-sidecar "${STAGE}/bin/"
           cp target/release/zed-latex-sync-sidecar "${STAGE}/bin/"
           cp target/release/zed-typst-sync-sidecar "${STAGE}/bin/"
-          cp -r extensions/pdf-viewer extensions/latex-sync extensions/typst-sync "${STAGE}/extensions/"
+          cp -r extensions/pdf-viewer extensions/latex-sync extensions/typst-sync extensions/org "${STAGE}/extensions/"
           cp assets/images/szed_logo.svg "${STAGE}/"
           cp SZED.md README.md "${STAGE}/"
           if [ -f LICENSE-GPL ]; then cp LICENSE-GPL "${STAGE}/"; fi
@@ -116,6 +119,7 @@ jobs:
             ln -sfn "${SCRIPT_DIR}/extensions/${ext}" "${EXT_DIR}/${ext}"
           done
           echo "Installed szed science extensions into ${EXT_DIR}"
+          echo "For Org highlighting and org-lsp, install ${SCRIPT_DIR}/extensions/org as a Dev Extension and add ${SCRIPT_DIR}/bin to PATH"
           echo "Launch with: ${SCRIPT_DIR}/bin/szed"
           EOF
           chmod +x "${STAGE}/install-extensions.sh"
@@ -140,11 +144,11 @@ jobs:
           trap 'rm -rf "${TMP_DIR}"' EXIT
           tar -xzf "${STAGE}.tar.gz" -C "${TMP_DIR}"
           EXTRACTED="${TMP_DIR}/${STAGE}"
-          for bin in szed zed-pdf-sidecar zed-latex-sync-sidecar zed-typst-sync-sidecar; do
+          for bin in szed org-lsp zed-pdf-sidecar zed-latex-sync-sidecar zed-typst-sync-sidecar; do
             test -x "${EXTRACTED}/bin/${bin}"
           done
           test -x "${EXTRACTED}/install-extensions.sh"
-          for ext in pdf-viewer latex-sync typst-sync; do
+          for ext in pdf-viewer latex-sync typst-sync org; do
             test -f "${EXTRACTED}/extensions/${ext}/extension.toml"
           done
 
@@ -169,18 +173,20 @@ jobs:
                    "${DEB_ROOT}/usr/share/applications"
 
           cp target/release/zed "${DEB_ROOT}/usr/bin/szed"
+          cp target/release/org-lsp "${DEB_ROOT}/usr/bin/"
           cp target/release/zed-pdf-sidecar "${DEB_ROOT}/usr/bin/"
           cp target/release/zed-latex-sync-sidecar "${DEB_ROOT}/usr/bin/"
           cp target/release/zed-typst-sync-sidecar "${DEB_ROOT}/usr/bin/"
-          cp -r extensions/pdf-viewer extensions/latex-sync extensions/typst-sync "${DEB_ROOT}/usr/share/szed/extensions/"
+          cp -r extensions/pdf-viewer extensions/latex-sync extensions/typst-sync extensions/org "${DEB_ROOT}/usr/share/szed/extensions/"
           cp assets/images/szed_logo.svg "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps/szed.svg"
 
           cat > "${DEB_ROOT}/usr/share/applications/szed.desktop" <<'EOF'
           [Desktop Entry]
           Name=szed (Scientific Zed)
-          Comment=Scientific Zed — GPU-accelerated editor with PDF, LaTeX SyncTeX, Typst, and Notebook workflows
+          Comment=Scientific Zed — GPU-accelerated editor with PDF, LaTeX SyncTeX, Typst, Org-mode, and Notebook workflows
           Exec=/usr/bin/szed %U
           Icon=szed
+          StartupWMClass=dev.zed.Zed-Dev
           Terminal=false
           Type=Application
           Categories=Development;Science;TextEditor;
@@ -241,15 +247,17 @@ jobs:
           mkdir -p %{buildroot}/usr/share/icons/hicolor/scalable/apps
           mkdir -p %{buildroot}/usr/share/applications
           cp "${PWD}/target/release/zed" %{buildroot}/usr/bin/szed
+          cp "${PWD}/target/release/org-lsp" %{buildroot}/usr/bin/
           cp "${PWD}/target/release/zed-pdf-sidecar" %{buildroot}/usr/bin/
           cp "${PWD}/target/release/zed-latex-sync-sidecar" %{buildroot}/usr/bin/
           cp "${PWD}/target/release/zed-typst-sync-sidecar" %{buildroot}/usr/bin/
-          cp -r "${PWD}/extensions/pdf-viewer" "${PWD}/extensions/latex-sync" "${PWD}/extensions/typst-sync" %{buildroot}/usr/share/szed/extensions/
+          cp -r "${PWD}/extensions/pdf-viewer" "${PWD}/extensions/latex-sync" "${PWD}/extensions/typst-sync" "${PWD}/extensions/org" %{buildroot}/usr/share/szed/extensions/
           cp "${PWD}/assets/images/szed_logo.svg" %{buildroot}/usr/share/icons/hicolor/scalable/apps/szed.svg
           cp "${PWD}/deb-pkg/usr/share/applications/szed.desktop" %{buildroot}/usr/share/applications/szed.desktop
 
           %files
           /usr/bin/szed
+          /usr/bin/org-lsp
           /usr/bin/zed-pdf-sidecar
           /usr/bin/zed-latex-sync-sidecar
           /usr/bin/zed-typst-sync-sidecar
@@ -297,10 +305,12 @@ jobs:
         run: |
           cargo build --release --locked `
             -p zed `
+            -p org_lsp `
             -p zed_pdf_sidecar `
             -p zed_latex_sync_sidecar `
             -p zed_typst_sync_sidecar `
             --bin zed `
+            --bin org-lsp `
             --bin zed-pdf-sidecar `
             --bin zed-latex-sync-sidecar `
             --bin zed-typst-sync-sidecar
@@ -313,10 +323,11 @@ jobs:
           $stage = "szed-$ver-x86_64-pc-windows-msvc"
           New-Item -ItemType Directory -Force -Path "$stage/bin", "$stage/extensions" | Out-Null
           Copy-Item "target/release/zed.exe" "$stage/bin/szed.exe"
+          Copy-Item "target/release/org-lsp.exe" "$stage/bin/"
           Copy-Item "target/release/zed-pdf-sidecar.exe" "$stage/bin/"
           Copy-Item "target/release/zed-latex-sync-sidecar.exe" "$stage/bin/"
           Copy-Item "target/release/zed-typst-sync-sidecar.exe" "$stage/bin/"
-          Copy-Item -Recurse "extensions/pdf-viewer", "extensions/latex-sync", "extensions/typst-sync" "$stage/extensions/"
+          Copy-Item -Recurse "extensions/pdf-viewer", "extensions/latex-sync", "extensions/typst-sync", "extensions/org" "$stage/extensions/"
           Copy-Item "SZED.md", "README.md", "assets/images/szed_logo.svg" "$stage/"
 
           @'
@@ -379,45 +390,27 @@ jobs:
           body: |
             `szed` (Scientific Zed) is an experimental fork of Zed for scientific computing and academic writing. It tracks upstream `zed/main` and prototypes a generic GPUI custom-view extension system. The goal is upstream adoption in main Zed.
 
-            ## What is new in szed-v0.5.0
+            ## What is new in szed-v0.6.0
 
-            ### VS Code-grade Jupyter notebook support
+            ### Org-mode and hybrid Obsidian vault stack
 
-            - `image/svg+xml` outputs render on a background thread using GPUI's native SVG renderer.
-            - `text/latex` outputs and Markdown math (`$...$` and `$$...$$`) render as Unicode math with a toggle for raw LaTeX source.
-            - HTML outputs and Plotly, Bokeh, Plotato, and Vega-Lite specs show inline visual previews when available and open standalone HTML previews.
-            - Base64 images decode on a background thread and respect HiDPI PNG sizing metadata.
-            - Large plain-text outputs and tables paginate inline with expandable previews to keep memory usage bounded.
-            - Code cells support interactive kernel `stdin` prompts, batched async streaming, and collapsible outputs.
-            - You can create a new `.ipynb` file from the File menu or the project panel (`New Jupyter Notebook`).
-            - The notebook More options menu lets you place cell outputs below, to the right, or to the left of each cell.
-            - `Ctrl+Enter` now runs notebook cells cleanly when you use the Linux VS Code keymap.
+            - Adds three isolated workspace crates (`org_core`, `org_lsp`, `org_mode`) and a bundled `extensions/org` grammar and LSP extension with no edits to `crates/editor` or `crates/workspace`.
+            - Supports three-state Emacs-style heading folding (`Tab` and `Shift+Tab`), TODO cycling (`Ctrl+C Ctrl+T`), checkbox toggling (`Ctrl+C Ctrl+C`), tag editing, active and inactive timestamps, Org table alignment, Daily Notes with open-task carry-over (`Ctrl+Alt+D` / `Cmd+Ctrl+D`), and Quick Capture (`Ctrl+Alt+C` / `Cmd+Ctrl+C`).
+            - Indexes `.org` and `.md` notes together by `:ID:`, titles, and `[[wikilinks]]`. The **Org Vault Panel** (`Ctrl+Alt+V` / `Cmd+Ctrl+V`) shows live Backlinks, Unlinked Mentions with one-click link conversion, Cross-Vault Agenda, and Tags.
+            - Opens an interactive GPUI **Knowledge Graph** (`Ctrl+Alt+G` / `Cmd+Ctrl+G`) with local and global modes, force-directed layout, pan/zoom, and click-to-open note navigation that reuses the current workspace cleanly.
+            - Opens a live rendered **Org Preview** beside the editor (`Ctrl+Shift+V` / `Cmd+Shift+V`) supporting math, tables, images, SVGs, and PDF embeds, plus Org-Babel execution (`Ctrl+Alt+Enter` / `Cmd+Alt+Enter`) with `#+RESULTS:` writeback and Typst/PDF export.
+            - Ships `org-lsp` and `extensions/org` with comprehensive Org syntax highlighting (including heading levels), outline queries, code-block injections, link navigation, completions, hover note previews, link-safe rename, and broken-link diagnostics.
 
-            ### Native GPUI SVG viewer
+            ### Packaging and desktop branding
 
-            - `.svg` files open in a native GPUI preview pane by default (`svg_preview.open_svg_files_in_preview`).
-            - The viewer supports HiDPI zoom, drag pan, and live reload when the file changes on disk.
-            - You can switch backgrounds between checkerboard, light, and dark (`Ctrl+Shift+B` or `Cmd+Shift+B`).
-            - You can toggle the raw XML source (`Ctrl+Shift+V` or `Cmd+Shift+V`) or open it in a split pane (`Ctrl+K V` or `Cmd+K V`).
-            - Zoom shortcuts match the image viewer (`Ctrl+=`, `Ctrl+-`, `Ctrl+0`, `Ctrl+1`, and `Ctrl+Shift+0` on Linux and Windows, with `Cmd` on macOS).
-
-            ### Faster PDF viewer
-
-            - `zed_pdf_sidecar` loads `libpdfium` or `libpoppler-glib` with `libcairo` in-process on Unix when installed, and falls back to `poppler-utils` CLI tools.
-            - The sidecar adds an LRU tile cache and async render cancellation to skip stale work during fast scrolling or zoom.
-            - `extension_views` virtualizes PDF pages, adds a multi-DPI LRU tile cache, and debounces GPU-scaled zoom.
-
-            ### Orca Chats dock panel
-
-            - You can add or send editor selections and excerpts directly to the active Orca chat from the context menu or the quick action bar.
-            - Keymaps trigger the same actions (`Ctrl+Alt+>` and `Ctrl+Alt+Shift+Enter` on Linux, `Cmd+Ctrl+>` and `Cmd+Ctrl+Shift+Enter` on macOS, `Ctrl+Alt+Shift+.` and `Ctrl+Alt+Shift+Enter` on Windows).
-            - The transcript view keeps the scroll position at the top of the latest agent response so you can read long replies from the start.
-            - Composer `Enter` and `Shift+Enter` bindings now target `OrcaPanelComposer > Editor`.
+            - Restores the centered `szed` logo header in `README.md` and adds `StartupWMClass=dev.zed.Zed-Dev` to the Linux `.desktop` entry so Wayland and X11 compositors match running windows to the `szed` icon.
+            - Bundles `org-lsp` and `extensions/org` in release archives and packages.
 
             ## Core capabilities
 
             - Native GPUI PDF viewer, LaTeX SyncTeX, and Typst live preview (`typst watch`) built on `extension_views` and `extension_sidecar`.
             - Native GPUI SVG viewer (`svg_preview`) with HiDPI zoom, drag pan, background cycling, live reload, and XML source toggle.
+            - Org-mode and hybrid Obsidian vault workflows (`org_mode`, `org_lsp`, `extensions/org`) with outliner folding, TODOs, agenda, backlinks, unlinked mentions, interactive Knowledge Graph (`Ctrl+Alt+G`), Vault Panel (`Ctrl+Alt+V`), side preview (`Ctrl+Shift+V`), and Org-Babel execution.
             - Jupyter notebook editor with rich outputs, interactive `stdin`, side-by-side output layouts, lossless save, command-mode shortcuts, and a live Notebook Variable Explorer drawer.
             - Native Orca Chats dock panel (`Ctrl+Alt+O`) to browse local Orca sessions, read Markdown transcripts, attach active files, start new chats, and send replies.
 
