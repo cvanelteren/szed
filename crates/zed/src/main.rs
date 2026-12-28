@@ -722,6 +722,7 @@ fn main() {
         extension_views::init_workspace(cx);
         orca_panel::init(cx);
         org_mode::init(cx);
+        evidence_review::init(cx);
         repl::notebook::init(cx);
         diagnostics::init(cx);
 

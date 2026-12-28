@@ -56,6 +56,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
         MenuItem::action("Org Vault", org_mode::ToggleVaultPanel),
         MenuItem::action("Org Knowledge Graph", org_mode::OpenKnowledgeGraph),
         MenuItem::action("Org Preview", org_mode::OpenPreviewToTheSide),
+        MenuItem::action("Evidence Review", evidence_review::ToggleFocus),
         MenuItem::action("Git Panel", git_panel::ToggleFocus),
         MenuItem::separator(),
         MenuItem::action("Diagnostics", diagnostics::Deploy),
