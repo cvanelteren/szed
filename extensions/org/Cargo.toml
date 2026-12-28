@@ -1,12 +1,11 @@
+[workspace]
+
 [package]
 name = "zed_org"
 version = "0.1.0"
-edition.workspace = true
-publish.workspace = true
+edition = "2024"
+publish = false
 license = "GPL-3.0-or-later"
-
-[lints]
-workspace = true
 
 [lib]
 path = "src/org.rs"
