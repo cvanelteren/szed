@@ -5985,6 +5985,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "evidence_review"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "db",
+ "editor",
+ "fs",
+ "gpui",
+ "log",
+ "project",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "text",
+ "theme",
+ "ui",
+ "util",
+ "workspace",
+]
+
+[[package]]
 name = "exec"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -23420,6 +23442,7 @@ dependencies = [
  "encoding_selector",
  "env_logger 0.11.8",
  "etw_tracing",
+ "evidence_review",
  "extension",
  "extension_host",
  "extension_views",

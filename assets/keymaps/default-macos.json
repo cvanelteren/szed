@@ -1873,6 +1873,18 @@
       "cmd-ctrl-g": "org_mode::OpenKnowledgeGraph",
       "cmd-ctrl-d": "org_mode::OpenDailyNote",
       "cmd-ctrl-c": "org_mode::QuickCapture",
+      "cmd-ctrl-e": "evidence_review::ToggleFocus",
+    },
+  },
+  {
+    "context": "EvidenceReviewPanel && !Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "j": "evidence_review::SelectNextClaim",
+      "down": "evidence_review::SelectNextClaim",
+      "k": "evidence_review::SelectPreviousClaim",
+      "up": "evidence_review::SelectPreviousClaim",
+      "enter": "evidence_review::JumpToSelectedClaim",
     },
   },
   {

@@ -264,6 +264,7 @@ members = [
     # szed (Scientific Zed)
     #
 
+    "crates/evidence_review",
     "crates/extension_sidecar",
     "crates/extension_views",
     "crates/orca_panel",
@@ -519,6 +520,7 @@ ztracing_macro = { path = "crates/ztracing_macro" }
 # szed (Scientific Zed)
 #
 
+evidence_review = { path = "crates/evidence_review" }
 extension_sidecar = { path = "crates/extension_sidecar" }
 extension_views = { path = "crates/extension_views" }
 orca_panel = { path = "crates/orca_panel" }
